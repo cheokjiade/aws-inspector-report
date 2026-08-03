@@ -1,6 +1,6 @@
 from datetime import datetime, timezone, timedelta
 import pytest
-from inspector_report.processing import normalize_findings, age_bucket
+from inspector_report.processing import normalize_findings, age_bucket, filter_findings_by_repo
 
 
 def make_finding(severity="HIGH", repo="my-app", days_ago=10, remediation_text=None):
@@ -199,3 +199,24 @@ def test_normalize_in_use_unaffected_by_trailing_non_ecr_resource():
     result = normalize_findings(raw)
     assert result[0]["in_use"] is True
     assert result[0]["tags"] == ["live"]
+
+
+# --- filter_findings_by_repo ---
+
+def test_filter_findings_by_repo_matches_any_resource():
+    finding = {
+        "findingArn": "arn:multi",
+        "resources": [
+            {"details": {"awsEcrContainerImage": {"repositoryName": "other"}}},
+            {"details": {"awsEcrContainerImage": {"repositoryName": "app-a"}}},
+        ],
+    }
+    assert filter_findings_by_repo([finding], ["app-a"]) == [finding]
+
+
+def test_filter_findings_by_repo_excludes_non_matching():
+    finding = {
+        "findingArn": "arn:none",
+        "resources": [{"details": {"awsEcrContainerImage": {"repositoryName": "other"}}}],
+    }
+    assert filter_findings_by_repo([finding], ["app-a"]) == []

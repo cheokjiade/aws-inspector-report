@@ -76,12 +76,17 @@ def filter_findings_by_repo(raw_findings, repos):
     """Keep only findings whose ECR repository is in repos.
 
     The Inspector API ANDs multiple ecrImageRepositoryName filter values, which would
-    match nothing, so more than one repository is filtered here instead.
+    match nothing, so more than one repository is filtered here instead. Matching is
+    across all of a finding's resources, not only the first, to preserve the behaviour
+    of the inline filter this replaced.
     """
     repo_set = set(repos)
     return [
         f for f in raw_findings
-        if get_image_details(f).get("repositoryName") in repo_set
+        if any(
+            resource.get("details", {}).get("awsEcrContainerImage", {}).get("repositoryName") in repo_set
+            for resource in f.get("resources", [])
+        )
     ]
 
 
