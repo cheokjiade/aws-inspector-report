@@ -244,15 +244,18 @@ def test_config_for_partial_severity_selection_filters():
     assert list(session.config_for(env).severities) == ["CRITICAL", "HIGH"]
 
 
-def test_config_for_translates_untriaged_to_the_apis_informational_value():
-    """UNTRIAGED is this app's own display label (see processing.normalize_
-    findings); Inspector's ListFindings filter only understands INFORMATIONAL
-    for what the UI shows as "Untriaged" - sending "UNTRIAGED" straight
-    through would silently match zero findings."""
+def test_config_for_expands_untriaged_to_both_api_values_it_represents():
+    """"Untriaged" in the GUI is a display bucket, not a single API value:
+    processing.normalize_findings fills it from both findings Inspector marks
+    INFORMATIONAL and findings whose severity it doesn't recognise at all,
+    which come back from Inspector labeled literally "UNTRIAGED" (see
+    botocore's inspector2 Severity enum). Selecting Untriaged must request
+    both, or a selection that includes it would silently miss whichever one
+    wasn't asked for."""
     session = st.SessionState()
     env = _verified_env(session)
     session.options.severities = ["CRITICAL", "UNTRIAGED"]
-    assert list(session.config_for(env).severities) == ["CRITICAL", "INFORMATIONAL"]
+    assert list(session.config_for(env).severities) == ["CRITICAL", "INFORMATIONAL", "UNTRIAGED"]
 
 
 def test_config_for_inherits_global_options():

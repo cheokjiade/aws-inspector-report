@@ -24,7 +24,7 @@ effect depends on which pipeline type is running:
 |---|---|
 | Merge request | `test:linux`, `check:invariants` |
 | Branch push (no open MR) | `test:linux`, `check:invariants` |
-| Default branch push | `test:linux`, `check:invariants` |
+| Default branch push | `test:linux`, `check:invariants`, `checksums` |
 | Tag push | `test:linux`, `check:invariants`, `check:version`, `checksums`, `publish:windows`, `release` |
 
 `test:linux` and `check:invariants` have no `rules:` restricting them, so they run -

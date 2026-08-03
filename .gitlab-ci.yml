@@ -107,7 +107,12 @@ build:windows:
     - |
       $p = Start-Process -FilePath dist\InspectorReport.exe -ArgumentList '--selftest' -Wait -PassThru -NoNewWindow
       if ($p.ExitCode -ne 0) {
-        Write-Error "selftest failed with exit code $($p.ExitCode)"
+        # Write-Host, not Write-Error, and in this order deliberately: GitLab
+        # Runner sets $ErrorActionPreference = 'Stop' for PowerShell shells,
+        # which makes Write-Error a terminating call - putting it before the
+        # log dump (as an earlier version of this block did) meant the dump
+        # below never ran. Print everything with Write-Host, then exit.
+        Write-Host "selftest failed with exit code $($p.ExitCode)"
         # selftest() writes the same diagnostic to this file (in addition to
         # stderr) specifically because a GUI-subsystem process has no console
         # for that stderr write to land in - see inspector_report/gui/__main__.py.

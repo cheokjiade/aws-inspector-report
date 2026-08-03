@@ -38,7 +38,7 @@ Generate Excel workbooks summarizing ECR container image vulnerability findings 
 | Flag | Type | Default | Effect |
 |---|---|---|---|
 | `--output FILE` | string | `{account_id}-inspector-report-{YYMMDD}-{HHmm}.xlsx` | Main report filename. `-latest.xlsx` and `-ecr-cleanup.xlsx` variants are derived from this. |
-| `--severity LEVEL` | repeatable | (all) | Filter by severity: `CRITICAL`, `HIGH`, `MEDIUM`, `LOW`, `INFORMATIONAL` |
+| `--severity LEVEL` | repeatable | (all) | Filter by severity: `CRITICAL`, `HIGH`, `MEDIUM`, `LOW`, `INFORMATIONAL`, `UNTRIAGED` |
 | `--repo NAME` | repeatable | (all) | Filter by ECR repository name |
 | `--status STATUS` | repeatable | `ACTIVE` | Filter by finding status: `ACTIVE`, `SUPPRESSED`, `CLOSED` |
 | `--region REGION` | string | `$AWS_DEFAULT_REGION` | AWS region |
@@ -156,7 +156,7 @@ lookup, because missing ECR data changes which findings the report lists.
 
 Fixed order throughout all reports: `CRITICAL`, `HIGH`, `MEDIUM`, `LOW`, `UNTRIAGED`.
 
-Inspector's `INFORMATIONAL` severity is accepted as a filter input but mapped to `UNTRIAGED` in output.
+`UNTRIAGED` in output is a display bucket, not solely Inspector's own `UNTRIAGED` severity: it also catches findings Inspector marks `INFORMATIONAL`. Both `INFORMATIONAL` and `UNTRIAGED` are accepted as filter inputs — pass both to catch every finding that would display as `Untriaged`.
 
 ### Age buckets
 

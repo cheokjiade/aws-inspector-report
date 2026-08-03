@@ -95,7 +95,7 @@ python report.py
 | Flag | Description | Default |
 |------|-------------|---------|
 | `--output FILE` | Output filename. If omitted (the default name is used), a same-minute re-run gets a `-2`, `-3`, ... suffix instead of overwriting the previous run's files. An explicit `--output` always overwrites on every run. | `<account_id>-inspector-report-<YYMMDD-HHmm>.xlsx` |
-| `--severity LEVEL` | Filter by severity (repeatable): CRITICAL, HIGH, MEDIUM, LOW, INFORMATIONAL | all severities |
+| `--severity LEVEL` | Filter by severity (repeatable): CRITICAL, HIGH, MEDIUM, LOW, INFORMATIONAL, UNTRIAGED. Reports display both INFORMATIONAL and UNTRIAGED findings as "Untriaged" — pass both to catch every finding in that bucket. | all severities |
 | `--repo NAME` | Filter by ECR repo name (repeatable) | all repos |
 | `--status STATUS` | Finding status filter (repeatable): ACTIVE, SUPPRESSED, CLOSED | `ACTIVE` |
 | `--region REGION` | AWS region | `AWS_DEFAULT_REGION` env var |

@@ -15,20 +15,26 @@ from ..runner import RunConfig
 SEVERITY_LEVELS = ["CRITICAL", "HIGH", "MEDIUM", "LOW", "UNTRIAGED"]
 STATUS_LEVELS = ["ACTIVE", "SUPPRESSED", "CLOSED"]
 
-# "UNTRIAGED" is this app's own display label for whatever Inspector doesn't
-# classify as CRITICAL/HIGH/MEDIUM/LOW (see processing.normalize_findings) -
-# in practice, findings Inspector marks INFORMATIONAL or leaves unlabeled.
-# Inspector's ListFindings filter has no "UNTRIAGED" severity value to match
-# against (the CLI's --severity choices are CRITICAL/HIGH/MEDIUM/LOW/
-# INFORMATIONAL for exactly this reason - cli.py), so sending "UNTRIAGED"
-# straight through as a filter value matches nothing and silently returns
-# zero findings. Translate the UI label to the value the API understands
-# right before it leaves this module.
-_API_SEVERITY = {"UNTRIAGED": "INFORMATIONAL"}
+# "Untriaged" in the GUI is a display bucket, not a single API value:
+# processing.normalize_findings fills its "UNTRIAGED" label from *both*
+# findings Inspector itself marks "INFORMATIONAL" and any severity it
+# doesn't recognise at all (which comes back as literal "UNTRIAGED" -
+# botocore's inspector2 service model enumerates Severity as
+# INFORMATIONAL/LOW/MEDIUM/HIGH/CRITICAL/UNTRIAGED, so that is itself a
+# value Inspector can hand back, not just this app's invention). A
+# selection that includes Untriaged therefore has to request *both* API
+# values, or it would silently miss whichever one wasn't asked for. Every
+# other level maps to itself.
+_API_SEVERITY = {"UNTRIAGED": ["INFORMATIONAL", "UNTRIAGED"]}
 
 
 def _severities_for_api(levels):
-    return [_API_SEVERITY.get(level, level) for level in levels]
+    expanded = []
+    for level in levels:
+        expanded.extend(_API_SEVERITY.get(level, [level]))
+    # De-duplicate while preserving order, in case some future selection
+    # already contributed a value another level also expands to.
+    return list(dict.fromkeys(expanded))
 
 NOT_CONFIGURED = "not_configured"
 VERIFIED = "verified"

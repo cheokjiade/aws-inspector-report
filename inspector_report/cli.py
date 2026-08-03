@@ -17,9 +17,11 @@ def parse_args(argv=None):
     )
     parser.add_argument(
         "--severity", action="append", default=[],
-        choices=["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFORMATIONAL"],
+        choices=["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFORMATIONAL", "UNTRIAGED"],
         metavar="LEVEL",
-        help="Filter by severity (repeatable): CRITICAL, HIGH, MEDIUM, LOW, INFORMATIONAL"
+        help="Filter by severity (repeatable): CRITICAL, HIGH, MEDIUM, LOW, INFORMATIONAL, UNTRIAGED. "
+             "Findings display as 'Untriaged' regardless of which of INFORMATIONAL/UNTRIAGED "
+             "Inspector reported; pass both to catch every finding in that display bucket."
     )
     parser.add_argument(
         "--repo", action="append", default=[],

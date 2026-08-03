@@ -36,7 +36,7 @@ out with only one platform attached.
 
 4. **Watch the pipeline: `test:linux`, `check:invariants`, `check:version`,
    `build:windows`, `checksums`, `publish:windows`, `release`.**
-   The first two run in parallel in the test stage; the rest run in that order.
+   The first three run in parallel in the test stage; the rest run in that order.
    `check:invariants` greps for a stray `print()` outside `cli.py` or a stray `boto3`
    import outside `awsapi.py` (AGENTS.md invariants 2 and 3) and fails the pipeline on
    a hit. `check:version` runs before `build:windows` on purpose — a
