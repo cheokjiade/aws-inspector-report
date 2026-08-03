@@ -171,7 +171,9 @@ Add one environment per AWS account, paste the credentials your SSO portal or
 press **Test connection** to confirm the account, then **Run all**.
 
 - Credentials are held in memory only. They are never written to disk and never
-  appear in the log.
+  appear in the log. Windows clipboard history (Win+V) retains the pasted block
+  outside the application entirely, though - clear it separately if that matters
+  to you.
 - Environment names, regions, output folders and report options are remembered
   between sessions; credentials are not, so each session starts with a paste.
 - Environments run one at a time. A failure in one does not stop the others.
