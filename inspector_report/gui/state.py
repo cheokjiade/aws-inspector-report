@@ -71,6 +71,7 @@ class Environment:
         self.override_output_dir = None
         self.override_repos = None
         self.override_policy = None
+        self.remembered_region = ""
 
     def apply_paste(self, text):
         """Parse pasted credentials. Returns the parser's warnings."""
@@ -80,6 +81,8 @@ class Environment:
         self.status = NOT_CONFIGURED
         self.status_detail = ""
         self.verified_at = None
+        if result.credentials.region:
+            self.remembered_region = result.credentials.region
         return result.warnings
 
     def mark_verified(self, account_id, now=None):
