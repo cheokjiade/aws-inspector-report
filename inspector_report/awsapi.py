@@ -82,11 +82,29 @@ def get_account_id(session):
     return session.client("sts").get_caller_identity()["Account"]
 
 
+def _apply_repo_filter(findings, repos):
+    """Apply the client-side repository filter used when more than one repo is requested.
+
+    Applied on both the success and the partial-failure path: a partial report must
+    still respect the repository filter the caller asked for.
+    """
+    if len(repos) > 1:
+        return filter_findings_by_repo(findings, repos)
+    return findings
+
+
 def fetch_findings(session, severities=(), repos=(), statuses=("ACTIVE",), cancel=None):
     """Fetch ECR package-vulnerability findings.
 
-    Raises PartialFindingsError if pagination fails after at least one page, so a run
-    that loses access mid-fetch can still report what it has.
+    Raises PartialFindingsError if pagination fails after at least one page was read -
+    tracked explicitly by a page counter, not by whether any findings were collected, so
+    a first page that legitimately contains zero findings still counts as "read" and a
+    later failure is reported as partial rather than total. A run that loses access
+    mid-fetch can still report what it has.
+
+    cancel, if given, is checked before each page's findings are merged in: a page
+    already retrieved from the API is discarded, not partially merged, when
+    cancellation is observed.
     """
     client = session.client("inspector2")
     paginator = client.get_paginator("list_findings")
@@ -108,20 +126,20 @@ def fetch_findings(session, severities=(), repos=(), statuses=("ACTIVE",), cance
         ]
 
     findings = []
+    pages_read = 0
     pages = paginator.paginate(filterCriteria=filter_criteria)
     try:
         for page in pages:
             if cancel and cancel():
                 break
             findings.extend(page.get("findings", []))
+            pages_read += 1
     except Exception as exc:
-        if findings:
-            raise PartialFindingsError(findings, exc)
+        if pages_read:
+            raise PartialFindingsError(_apply_repo_filter(findings, repos), exc)
         raise
 
-    if len(repos) > 1:
-        findings = filter_findings_by_repo(findings, repos)
-    return findings
+    return _apply_repo_filter(findings, repos)
 
 
 def fetch_all_ecr_repos(session):
@@ -142,6 +160,9 @@ def fetch_ecr_images(session, repo_names, cancel=None, on_error=None):
     Per-repository failures are reported through on_error(repo, exc) and skipped, which
     is what the old bare "except Exception: continue" did - except that a credential
     failure is re-raised instead of quietly emptying the rest of the report.
+
+    cancel, if given, is checked once per repository, before that repository's pages are
+    fetched - not mid-pagination within a single repository's describe_images calls.
     """
     client = session.client("ecr")
     all_images = {}

@@ -49,6 +49,22 @@ def test_make_session_without_credentials_is_ambient():
     assert session.region_name == "eu-west-1"
 
 
+# --- get_account_id ---
+
+def test_get_account_id_returns_the_account():
+    session = MagicMock()
+    session.client.return_value.get_caller_identity.return_value = {"Account": "111222333444"}
+    assert awsapi.get_account_id(session) == "111222333444"
+    session.client.assert_called_once_with("sts")
+
+
+def test_get_account_id_raises_instead_of_returning_unknown():
+    session = MagicMock()
+    session.client.return_value.get_caller_identity.side_effect = _client_error("ExpiredTokenException")
+    with pytest.raises(ClientError):
+        awsapi.get_account_id(session)
+
+
 # --- fetch_findings ---
 
 def test_fetch_findings_returns_findings():
@@ -115,6 +131,35 @@ def test_fetch_findings_raises_partial_after_first_page():
     with pytest.raises(awsapi.PartialFindingsError) as excinfo:
         awsapi.fetch_findings(session)
     assert excinfo.value.findings == [SAMPLE_FINDING]
+
+
+def test_fetch_findings_raises_partial_when_first_page_was_empty():
+    """A page was read even though it happened to carry zero findings - the caller
+    must still learn that partial data was retrieved rather than none at all."""
+    def pages():
+        yield {"findings": []}
+        raise _client_error("ExpiredTokenException")
+
+    session, _ = _session_with_pages(pages())
+    with pytest.raises(awsapi.PartialFindingsError) as excinfo:
+        awsapi.fetch_findings(session)
+    assert excinfo.value.findings == []
+
+
+def test_partial_findings_respect_the_repo_filter():
+    """A PartialFindingsError raised with a multi-repo filter configured must not
+    leak findings from repos the caller never asked for."""
+    other = dict(SAMPLE_FINDING, findingArn="arn:2", resources=[{
+        "details": {"awsEcrContainerImage": {"repositoryName": "other"}}}])
+
+    def pages():
+        yield {"findings": [SAMPLE_FINDING, other]}
+        raise _client_error("ExpiredTokenException")
+
+    session, _ = _session_with_pages(pages())
+    with pytest.raises(awsapi.PartialFindingsError) as excinfo:
+        awsapi.fetch_findings(session, repos=["my-app", "app-b"])
+    assert [f["findingArn"] for f in excinfo.value.findings] == ["arn:1"]
 
 
 def test_fetch_findings_stops_when_cancelled():
