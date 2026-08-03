@@ -183,6 +183,37 @@ press **Test connection** to confirm the account, then **Run all**.
 
 The command line is unchanged and remains the right tool for scheduled runs.
 
+## Releasing
+
+Versions live in one place: `inspector_report/__init__.py`.
+
+1. Bump `__version__`, commit, and tag: `git tag v1.2.0 && git push --tags`
+2. The pipeline runs the tests, checks the tag matches `__version__`, builds
+   `InspectorReport-1.2.0-windows-x64.exe`, and creates the GitLab release.
+3. On a Mac, build and attach the macOS bundle:
+
+   ```bash
+   ./scripts/build-macos.sh
+   GITLAB_PROJECT=team/aws-inspector-report GITLAB_TOKEN=<pat-with-api-scope> \
+     ./scripts/publish-macos.sh v1.2.0
+   ```
+
+The macOS step is manual because this GitLab instance has no macOS runner
+(see `docs/RUNNERS.md`). The architecture of the Mac binary is whatever the
+building machine is: an x86_64 build also runs on Apple Silicon under Rosetta,
+while an arm64 build does not run on Intel Macs at all.
+
+### First run on a user's machine
+
+Both artifacts are unsigned:
+
+- **Windows** — SmartScreen shows "Windows protected your PC". Choose
+  **More info → Run anyway**.
+- **macOS** — Gatekeeper blocks it. Open **System Settings → Privacy &
+  Security**, find the blocked app, and choose **Open Anyway**. (The older
+  right-click → Open gesture no longer works for unsigned apps on macOS 15.)
+  From a terminal: `xattr -dr com.apple.quarantine InspectorReport.app`
+
 ## Output
 
 A single run produces up to three Excel workbooks. All of them are written at the end of the run, after every AWS call has finished — a run killed partway through leaves either the previous run's files untouched or nothing at all, never a partially-populated report.
