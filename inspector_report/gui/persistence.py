@@ -9,12 +9,15 @@ import json
 import os
 import sys
 import tempfile
+from dataclasses import fields
 
 from .state import Environment, GlobalOptions, SessionState
 
 APP_DIR_NAME = "InspectorReport"
 FILE_NAME = "session.json"
 FORMAT_VERSION = 1
+
+_OPTION_FIELDS = {f.name for f in fields(GlobalOptions)}
 
 
 def config_path(platform=None, env=None):
@@ -46,9 +49,15 @@ def _options_to_dict(options):
 
 
 def _options_from_dict(data):
+    """Rebuild options from disk, accepting only real option fields.
+
+    An allowlist rather than hasattr(): hasattr also matches methods, so a
+    corrupt file could replace effective_severities with a string and defer the
+    crash to a caller far outside load()'s guard.
+    """
     options = GlobalOptions()
     for key, value in (data or {}).items():
-        if hasattr(options, key):
+        if key in _OPTION_FIELDS:
             setattr(options, key, value)
     return options
 
@@ -82,10 +91,19 @@ def apply_dict(session, data):
     session.options = _options_from_dict(data.get("options"))
     session.environments = []
     for entry in environments:
-        env = Environment(entry["name"])
+        name = entry.get("name")
+        if not isinstance(name, str):
+            raise ValueError("environment name must be a string")
+        env = Environment(name)
         env.remembered_region = entry.get("remembered_region", "")
-        env.override_output_dir = entry.get("override_output_dir")
-        env.override_repos = entry.get("override_repos")
+        output_dir = entry.get("override_output_dir")
+        if output_dir is not None and not isinstance(output_dir, str):
+            raise ValueError("override_output_dir must be a string")
+        env.override_output_dir = output_dir
+        repos = entry.get("override_repos")
+        if repos is not None and not isinstance(repos, list):
+            raise ValueError("override_repos must be a list")
+        env.override_repos = repos
         policy = entry.get("override_policy")
         env.override_policy = _options_from_dict(policy) if policy else None
         session.environments.append(env)
