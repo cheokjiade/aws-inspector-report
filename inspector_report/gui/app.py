@@ -3,6 +3,7 @@
 import os
 import queue
 import threading
+import traceback
 import tkinter as tk
 from datetime import datetime, timezone
 from tkinter import messagebox, ttk
@@ -13,7 +14,7 @@ from .env_panel import EnvDetailPanel, EnvListPanel, mask_account_id
 from .log_panel import LogPanel
 from .options_panel import OptionsPanel
 from .redact import Redactor
-from .state import FAILED, SessionState
+from .state import SessionState
 from .worker import (EVENT_ENV_FINISHED, EVENT_ENV_STARTED, EVENT_PROGRESS,
                      EVENT_RUN_FINISHED, RunWorker)
 
@@ -135,7 +136,22 @@ class InspectorReportApp:
         conflicts = self.session.duplicate_account_output_conflicts()
         if conflicts and not self._confirm_conflicts(conflicts):
             return
-        self._start_run(self.session.runnable_environments())
+        targets = self.session.runnable_environments()
+        if not targets:
+            self._log_line("", self._nothing_runnable_message(), level="warning")
+            return
+        self._start_run(targets)
+
+    def _nothing_runnable_message(self):
+        """Explain why Run all found nothing to do, instead of silently
+        flashing busy and reporting an all-zeros summary."""
+        if not self.session.environments:
+            return "Run all: no environments configured yet."
+        for env in self.session.environments:
+            errors = self.session.validation_errors(env)
+            if errors:
+                return "Run all: nothing to run - {} ({})".format(env.name, errors[0])
+        return "Run all: nothing to run."
 
     def _run_this(self):
         env = self._selected_env
@@ -178,6 +194,7 @@ class InspectorReportApp:
         self._run_all_btn.configure(state=state)
         self._run_this_btn.configure(state=state)
         self._cancel_btn.configure(state=tk.NORMAL if busy else tk.DISABLED)
+        self._env_list.set_busy(busy)
         self._env_detail.set_busy(busy)
 
     # --- test connection (off the UI thread) ---
@@ -197,28 +214,42 @@ class InspectorReportApp:
         thread.start()
 
     def _test_connection_worker(self, env, credentials):
-        """Runs off the UI thread. Touches no widget - only posts to the queue."""
+        """Runs off the UI thread. Touches no widget - only posts to the queue.
+
+        The credentials snapshot travels in the payload too, so the poller can
+        tell a fresh result from a stale one once it's back on the UI thread.
+        """
         now = datetime.now(timezone.utc)
         try:
             session = awsapi.make_session(credentials, credentials.region)
             account_id = awsapi.get_account_id(session)
         except Exception as exc:
             message = self._redactor.scrub(awsapi.describe_error(exc))
-            self._queue.put((EVENT_TEST_CONNECTION_RESULT, {"env": env, "ok": False, "message": message}))
+            self._queue.put((EVENT_TEST_CONNECTION_RESULT,
+                             {"env": env, "credentials": credentials, "ok": False, "message": message}))
             return
         self._queue.put((EVENT_TEST_CONNECTION_RESULT,
-                         {"env": env, "ok": True, "account_id": account_id, "now": now}))
+                         {"env": env, "credentials": credentials, "ok": True,
+                          "account_id": account_id, "now": now}))
 
     # --- queue polling (UI thread only) ---
 
     def _poll_queue(self):
-        for _ in range(MAX_EVENTS_PER_POLL):
-            try:
-                kind, payload = self._queue.get_nowait()
-            except queue.Empty:
-                break
-            self._handle_event(kind, payload)
-        self._poll_queue_id = self.root.after(POLL_MS, self._poll_queue)
+        try:
+            for _ in range(MAX_EVENTS_PER_POLL):
+                try:
+                    kind, payload = self._queue.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    self._handle_event(kind, payload)
+                except Exception as exc:            # one bad event must not kill the loop
+                    self._log_exception("Error handling a UI event", exc)
+        finally:
+            # In a finally, not after the loop: if the loop itself somehow
+            # raises past the inner guard, the poller must still reschedule
+            # itself rather than silently going dead.
+            self._poll_queue_id = self.root.after(POLL_MS, self._poll_queue)
 
     def _handle_event(self, kind, payload):
         if kind == EVENT_PROGRESS:
@@ -236,20 +267,24 @@ class InspectorReportApp:
 
     def _apply_test_connection_result(self, payload):
         env = payload["env"]
+        # Credentials is a frozen dataclass, so == is a value comparison. If
+        # they no longer match what the test actually ran against, a re-paste
+        # landed while the test was in flight (or - belt and suspenders - some
+        # future path mutated credentials despite the busy-disabled paste box)
+        # and applying this result now would overwrite fresher state with a
+        # stale outcome.
+        if env.credentials != payload["credentials"]:
+            self._log_line(env.name,
+                            "Ignoring a connection test result for credentials that have since changed.",
+                            level="warning")
+            self._set_busy(False)
+            return
         if payload["ok"]:
             env.mark_verified(payload["account_id"], payload["now"])
             self._log_line(env.name, "Connection verified (account {}).".format(
                 mask_account_id(payload["account_id"])))
         else:
-            # state.py has no method for "a connection test failed" - only
-            # mark_verified/mark_expired/mark_running/mark_finished. Reusing the
-            # existing FAILED constant (rather than leaving status untouched)
-            # matters here: without it, re-testing an already-VERIFIED
-            # environment whose test now fails would still show the stale
-            # "account ...  expires in ..." line, since _format_status only
-            # special-cases status == VERIFIED.
-            env.status = FAILED
-            env.status_detail = payload["message"]
+            env.mark_test_failed(payload["message"])
             self._log_line(env.name, "Connection failed: {}".format(payload["message"]), level="error")
         self._env_list.refresh()
         if self._selected_env is env:
@@ -257,19 +292,31 @@ class InspectorReportApp:
         self._set_busy(False)
 
     def _poll_staleness(self):
-        changed = self.session.refresh_staleness()
-        for env in changed:
-            self._log_line(env.name, "Credentials now look stale - re-paste to be sure.", level="warning")
-        if changed:
-            self._env_list.refresh()
-            if self._selected_env in changed:
-                self._env_detail.refresh()
-        self._poll_staleness_id = self.root.after(STALENESS_POLL_MS, self._poll_staleness)
+        try:
+            changed = self.session.refresh_staleness()
+            for env in changed:
+                self._log_line(env.name, "Credentials now look stale - re-paste to be sure.", level="warning")
+            if changed:
+                self._env_list.refresh()
+                if self._selected_env in changed:
+                    self._env_detail.refresh()
+        except Exception as exc:
+            self._log_exception("Error checking credential staleness", exc)
+        finally:
+            self._poll_staleness_id = self.root.after(STALENESS_POLL_MS, self._poll_staleness)
 
     # --- logging ---
 
     def _log_line(self, env_name, message, level="info"):
         self._log.append(self._timestamp(), env_name, message, level=level)
+
+    def _log_exception(self, context, exc):
+        """Write a handler failure to the log rather than losing it to a dead
+        poll loop or a console nobody's watching. Task 5's planned
+        root.report_callback_exception hook is meant to reuse this same
+        format for Tk callback failures outside the poll loops."""
+        detail = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+        self._log_line("", "{}: {}".format(context, self._redactor.scrub(detail)), level="error")
 
     def _timestamp(self):
         return datetime.now().strftime("%H:%M:%S")

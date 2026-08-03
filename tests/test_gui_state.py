@@ -68,6 +68,17 @@ def test_verified_environment_can_run():
     assert env.can_run() is True
 
 
+def test_mark_test_failed_clears_verification():
+    session = st.SessionState()
+    env = _verified_env(session)
+    env.mark_test_failed("access key not valid in this region")
+    assert env.status == st.FAILED
+    assert env.account_id == ""
+    assert env.verified_at is None
+    assert "not valid" in env.status_detail
+    assert env.can_run() is True      # credentials are still complete; AWS is the authority
+
+
 # --- staleness ---
 
 def test_environment_with_known_expiry_goes_stale_after_it_passes():

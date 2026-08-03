@@ -95,6 +95,19 @@ class Environment:
         self.status = EXPIRED
         self.status_detail = "credentials look stale - re-paste to be sure"
 
+    def mark_test_failed(self, message):
+        """Record that a connection test failed for these credentials.
+
+        Clears any prior verification: a stale VERIFIED status would make
+        _format_status()'s account/expiry line outlive a failed re-test.
+        credentials.is_complete is untouched, so can_run() stays True - AWS,
+        not this test, is the authority on whether the credentials actually work.
+        """
+        self.account_id = ""
+        self.verified_at = None
+        self.status = FAILED
+        self.status_detail = message
+
     def mark_running(self):
         self.status = RUNNING
         self.status_detail = ""
