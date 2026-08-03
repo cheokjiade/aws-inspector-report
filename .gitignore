@@ -8,3 +8,7 @@ build/
 dist/
 *.spec.bak
 .buildvenv/
+
+# Stray generated files that have shown up at the repository root.
+/aws-inspector-report.zip
+/*.html

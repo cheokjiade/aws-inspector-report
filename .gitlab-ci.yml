@@ -1,0 +1,135 @@
+# Pipeline for aws-inspector-report.
+#
+# Runner tags this expects:
+#   docker  - a docker-executor runner for tests, checksums and releases
+#   windows - a shell-executor runner (PowerShell) with python.org Python 3.11+
+#
+# There is no macOS runner on this instance, so build:macos below is commented
+# out. Mac binaries are built locally with scripts/build-macos.sh and attached
+# to the release with scripts/publish-macos.sh. To enable CI builds instead:
+# register a runner tagged "macos" per docs/RUNNERS.md, then uncomment the job.
+
+stages:
+  - test
+  - build
+  - package
+  - release
+
+variables:
+  PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
+
+cache:
+  key:
+    files:
+      - requirements.txt
+      - requirements-build.txt
+  paths:
+    - .cache/pip
+
+test:linux:
+  stage: test
+  tags: [docker]
+  image: python:3.11
+  script:
+    - pip install -r requirements-dev.txt
+    - python -m pytest tests/ -q --junitxml=report.xml
+  artifacts:
+    when: always
+    reports:
+      junit: report.xml
+    expire_in: 30 days
+
+check:version:
+  stage: test
+  tags: [docker]
+  image: python:3.11
+  rules:
+    - if: $CI_COMMIT_TAG
+  script:
+    # Fail before anything is built or attached, not after.
+    - VERSION=$(python -c "import inspector_report; print(inspector_report.__version__)")
+    - echo "tag=$CI_COMMIT_TAG version=$VERSION"
+    - test "$CI_COMMIT_TAG" = "v$VERSION"
+
+build:windows:
+  stage: build
+  tags: [windows]
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  script:
+    # A shell executor keeps state between jobs, so the venv is always fresh -
+    # a reused one silently carries yesterday's dependencies.
+    - if (Test-Path .buildvenv) { Remove-Item -Recurse -Force .buildvenv }
+    - python -m venv .buildvenv
+    - .buildvenv\Scripts\python.exe -m pip install --upgrade pip
+    - .buildvenv\Scripts\pip.exe install -r requirements.txt -r requirements-build.txt
+    - .buildvenv\Scripts\pyinstaller.exe --clean --noconfirm packaging\inspector-report.spec
+    # A bundle missing its Tcl/Tk runtime builds cleanly and fails only when a
+    # user double-clicks it. Catch that here.
+    - dist\InspectorReport.exe --selftest
+    - $version = .buildvenv\Scripts\python.exe -c "import inspector_report; print(inspector_report.__version__)"
+    - New-Item -ItemType Directory -Force artifacts | Out-Null
+    - Copy-Item dist\InspectorReport.exe "artifacts\InspectorReport-$version-windows-x64.exe"
+  artifacts:
+    paths:
+      - artifacts/
+    expire_in: 30 days
+
+# build:macos:
+#   stage: build
+#   tags: [macos]
+#   rules:
+#     - if: $CI_COMMIT_TAG
+#     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+#   script:
+#     - rm -rf .buildvenv
+#     - python3 -m venv .buildvenv
+#     - .buildvenv/bin/pip install --upgrade pip
+#     - .buildvenv/bin/pip install -r requirements.txt -r requirements-build.txt
+#     # Homebrew Python without python-tk builds a bundle that cannot start.
+#     - .buildvenv/bin/python -c "import tkinter"
+#     - .buildvenv/bin/pyinstaller --clean --noconfirm packaging/inspector-report.spec
+#     - dist/InspectorReport.app/Contents/MacOS/InspectorReport --selftest
+#     - VERSION=$(.buildvenv/bin/python -c "import inspector_report; print(inspector_report.__version__)")
+#     - ARCH=$(.buildvenv/bin/python -c "import platform; print(platform.machine())")
+#     - mkdir -p artifacts
+#     # ditto, not zip: zip corrupts the symlinks inside an .app bundle.
+#     - ditto -c -k --keepParent dist/InspectorReport.app "artifacts/InspectorReport-$VERSION-macos-$ARCH.zip"
+#   artifacts:
+#     paths:
+#       - artifacts/
+#     expire_in: 30 days
+
+checksums:
+  stage: package
+  tags: [docker]
+  image: python:3.11
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  script:
+    # Whatever the pipeline actually produced - there may be no macOS artifact.
+    - cd artifacts
+    - sha256sum * > SHA256SUMS.txt
+    - cat SHA256SUMS.txt
+  artifacts:
+    paths:
+      - artifacts/
+    expire_in: 30 days
+
+release:
+  stage: release
+  tags: [docker]
+  image: registry.gitlab.com/gitlab-org/release-cli:latest
+  rules:
+    - if: $CI_COMMIT_TAG
+  script:
+    - echo "Releasing $CI_COMMIT_TAG"
+  release:
+    tag_name: $CI_COMMIT_TAG
+    name: "Inspector Report $CI_COMMIT_TAG"
+    description: |
+      Attached platforms: Windows (built by CI).
+      macOS is built locally and attached with scripts/publish-macos.sh -
+      if no macOS asset is listed below, it has not been published yet.
