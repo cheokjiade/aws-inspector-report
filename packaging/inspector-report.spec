@@ -21,10 +21,9 @@ analysis = Analysis(
     pathex=[ROOT],
     binaries=[],
     datas=[],
-    # Both modules are imported from code paths PyInstaller's static analysis
-    # does not follow from this entry point: botocore.docs is imported at AWS
-    # client-construction time (deep inside botocore.client), and
-    # openpyxl.cell._writer is imported only when a workbook is saved.
+    # PyInstaller's static analysis does not always follow these from this entry
+    # point, and a missing one fails at runtime rather than at build time. They
+    # are cheap to keep; verify with --selftest before removing either.
     hiddenimports=["botocore.docs", "openpyxl.cell._writer"],
     hookspath=[],
     runtime_hooks=[],

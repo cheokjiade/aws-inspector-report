@@ -71,10 +71,12 @@ def selftest():
     binary, so it touches all three rather than only the window.
     """
     import os
+    import shutil
     import tempfile
 
-    # 1. Excel writing - openpyxl's writer module is imported lazily by save(),
-    #    so nothing before this point would notice it missing.
+    # 1. Excel writing - proves this build can actually produce a report, not
+    #    just import the libraries that produce one.
+    directory = tempfile.mkdtemp(prefix="inspector-selftest-")
     try:
         from datetime import datetime, timezone
 
@@ -91,7 +93,6 @@ def selftest():
             "vulnerability_id": "CVE-0000-0000",
         }
         findings = [finding]
-        directory = tempfile.mkdtemp(prefix="inspector-selftest-")
         path = os.path.join(directory, "selftest.xlsx")
         excel.write_report(
             path,
@@ -99,14 +100,14 @@ def selftest():
             processing.build_repo_summary(findings),
             processing.build_repo_findings(findings),
         )
-        os.remove(path)
-        os.rmdir(directory)
     except Exception as exc:
         sys.stderr.write("selftest failed: cannot write a workbook: {}\n".format(exc))
         return 1
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)
 
-    # 2. AWS client construction - botocore resolves its service models from
-    #    bundled data files, which PyInstaller can miss. No network call.
+    # 2. AWS client construction - proves botocore's bundled service models
+    #    resolve for the clients this app actually uses. No network call.
     try:
         from .. import awsapi
         from ..credentials import Credentials
@@ -121,9 +122,10 @@ def selftest():
         sys.stderr.write("selftest failed: cannot build AWS clients: {}\n".format(exc))
         return 1
 
-    # 3. Tk. A build server with no interactive desktop session cannot open a
-    #    display, which says nothing about the bundle - so a missing or broken
-    #    Tcl/Tk is a failure, while an unavailable display is only a warning.
+    # 3. Tk - proves the Tcl/Tk runtime shipped with this build. A build server
+    #    with no interactive desktop session cannot open a display, which says
+    #    nothing about the bundle - so a missing or broken Tcl/Tk is a failure,
+    #    while an unavailable display is only a warning.
     try:
         import tkinter
     except Exception as exc:

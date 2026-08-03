@@ -1,11 +1,10 @@
 """Verify the frozen-binary selftest passes in-process.
 
 The build pipeline's only automated check on the packaged binary is
-`--selftest`, so this test exercises the same code path a CI runner would:
-writing a workbook (openpyxl's writer module is imported lazily by save())
-and constructing AWS clients (botocore resolves its docs module and service
-models at client-construction time) - both invisible to PyInstaller's static
-analysis from the gui.py entry point.
+`--selftest`, so this test exercises the same three stages a CI runner would:
+the Excel stage proves a workbook can actually be written by this build, the
+AWS stage proves botocore's bundled service models resolve, and the Tk stage
+proves the Tcl/Tk runtime shipped.
 
 The Tk step degrades to a warning when no display is available, so this test
 does not require one and can run headless in CI.
