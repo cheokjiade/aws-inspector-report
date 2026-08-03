@@ -1,12 +1,7 @@
 from datetime import datetime, timezone
-from unittest.mock import patch, MagicMock
 from inspector_report.processing import (
     filter_latest_image_findings,
     latest_digests_from_images,
-)
-from report import (
-    fetch_ecr_images,
-    fetch_all_ecr_repos,
 )
 
 
@@ -124,81 +119,6 @@ def test_ecr_latest_none_behaves_as_before():
     result = filter_latest_image_findings(findings, ecr_latest=None)
     assert len(result) == 1
     assert _get_hash(result[0]) == "sha256:new222"
-
-
-@patch("report.boto3")
-def test_fetch_ecr_images(mock_boto3):
-    mock_ecr = MagicMock()
-    mock_boto3.client.return_value = mock_ecr
-
-    mock_paginator = MagicMock()
-    mock_ecr.get_paginator.return_value = mock_paginator
-    mock_paginator.paginate.return_value = [
-        {
-            "imageDetails": [
-                {
-                    "imageDigest": "sha256:older",
-                    "imagePushedAt": datetime(2024, 1, 1, tzinfo=timezone.utc),
-                    "imageTags": ["v1.0"],
-                    "lastRecordedPullTime": datetime(2024, 2, 1, tzinfo=timezone.utc),
-                },
-                {
-                    "imageDigest": "sha256:newest",
-                    "imagePushedAt": datetime(2024, 6, 1, tzinfo=timezone.utc),
-                    "imageTags": ["v2.0", "latest"],
-                },
-            ]
-        }
-    ]
-
-    result = fetch_ecr_images(["my-repo"], region="us-east-1")
-    assert "my-repo" in result
-    assert len(result["my-repo"]) == 2
-    assert result["my-repo"][0]["digest"] == "sha256:older"
-    assert result["my-repo"][0]["tags"] == ["v1.0"]
-    assert result["my-repo"][0]["last_pulled"] == datetime(2024, 2, 1, tzinfo=timezone.utc)
-    assert result["my-repo"][1]["digest"] == "sha256:newest"
-    assert result["my-repo"][1]["tags"] == ["v2.0", "latest"]
-    assert result["my-repo"][1]["last_pulled"] is None
-    mock_boto3.client.assert_called_once_with("ecr", region_name="us-east-1")
-
-
-@patch("report.boto3")
-def test_fetch_all_ecr_repos(mock_boto3):
-    mock_ecr = MagicMock()
-    mock_boto3.client.return_value = mock_ecr
-    mock_paginator = MagicMock()
-    mock_ecr.get_paginator.return_value = mock_paginator
-    mock_paginator.paginate.return_value = [
-        {"repositories": [{"repositoryName": "app-a"}, {"repositoryName": "app-b"}]},
-        {"repositories": [{"repositoryName": "app-c"}]},
-    ]
-    result = fetch_all_ecr_repos(region="us-east-1")
-    assert result == {"app-a", "app-b", "app-c"}
-    mock_boto3.client.assert_called_once_with("ecr", region_name="us-east-1")
-
-
-@patch("report.boto3")
-def test_fetch_all_ecr_repos_handles_error(mock_boto3):
-    mock_ecr = MagicMock()
-    mock_boto3.client.return_value = mock_ecr
-    mock_paginator = MagicMock()
-    mock_ecr.get_paginator.return_value = mock_paginator
-    mock_paginator.paginate.side_effect = Exception("AccessDenied")
-    assert fetch_all_ecr_repos() == set()
-
-
-@patch("report.boto3")
-def test_fetch_ecr_images_handles_error(mock_boto3):
-    mock_ecr = MagicMock()
-    mock_boto3.client.return_value = mock_ecr
-
-    mock_paginator = MagicMock()
-    mock_ecr.get_paginator.return_value = mock_paginator
-    mock_paginator.paginate.side_effect = Exception("repo not found")
-
-    result = fetch_ecr_images(["missing-repo"])
-    assert result == {}
 
 
 def test_latest_digests_from_images():

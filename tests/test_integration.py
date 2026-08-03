@@ -1,6 +1,6 @@
 import os
 import sys
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 from datetime import datetime, timezone, timedelta
 import pytest
 import openpyxl
@@ -24,19 +24,20 @@ def make_raw_finding(severity="HIGH", repo="my-app", days_ago=10):
     }
 
 
-@patch("report.boto3.client")
-def test_main_creates_report(mock_client_factory, tmp_path):
-    mock_client = MagicMock()
-    mock_client_factory.return_value = mock_client
-    paginator = MagicMock()
-    mock_client.get_paginator.return_value = paginator
-    paginator.paginate.return_value = [{
-        "findings": [
-            make_raw_finding("CRITICAL", "app-a", 5),
-            make_raw_finding("HIGH", "app-a", 100),
-            make_raw_finding("MEDIUM", "app-b", 45),
-        ]
-    }]
+@patch("report.fetch_ecr_images")
+@patch("report.fetch_all_ecr_repos")
+@patch("report.get_account_id")
+@patch("report.fetch_findings")
+def test_main_creates_report(mock_fetch_findings, mock_get_account_id,
+                              mock_fetch_all_ecr_repos, mock_fetch_ecr_images, tmp_path):
+    mock_fetch_findings.return_value = [
+        make_raw_finding("CRITICAL", "app-a", 5),
+        make_raw_finding("HIGH", "app-a", 100),
+        make_raw_finding("MEDIUM", "app-b", 45),
+    ]
+    mock_get_account_id.return_value = "123456789012"
+    mock_fetch_all_ecr_repos.return_value = set()
+    mock_fetch_ecr_images.return_value = {}
 
     output = str(tmp_path / "integration_report.xlsx")
     sys.argv = ["report.py", "--output", output]
@@ -50,13 +51,16 @@ def test_main_creates_report(mock_client_factory, tmp_path):
     assert "app-b" in wb.sheetnames
 
 
-@patch("report.boto3.client")
-def test_main_empty_findings_creates_report(mock_client_factory, tmp_path):
-    mock_client = MagicMock()
-    mock_client_factory.return_value = mock_client
-    paginator = MagicMock()
-    mock_client.get_paginator.return_value = paginator
-    paginator.paginate.return_value = [{"findings": []}]
+@patch("report.fetch_ecr_images")
+@patch("report.fetch_all_ecr_repos")
+@patch("report.get_account_id")
+@patch("report.fetch_findings")
+def test_main_empty_findings_creates_report(mock_fetch_findings, mock_get_account_id,
+                                             mock_fetch_all_ecr_repos, mock_fetch_ecr_images, tmp_path):
+    mock_fetch_findings.return_value = []
+    mock_get_account_id.return_value = "123456789012"
+    mock_fetch_all_ecr_repos.return_value = set()
+    mock_fetch_ecr_images.return_value = {}
 
     output = str(tmp_path / "empty_report.xlsx")
     sys.argv = ["report.py", "--output", output]

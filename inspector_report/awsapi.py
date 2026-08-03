@@ -1,0 +1,171 @@
+"""Every AWS call, and nothing else.
+
+Each function takes an explicit boto3.Session. Constructing clients from ambient
+credentials would let one environment silently inherit another's - or the developer
+machine's - identity when several accounts are processed in one process.
+
+Nothing here is swallowed. The same ExpiredTokenException is fatal while resolving
+identity and merely degrading during the ECR sweep, so the caller decides.
+"""
+
+import boto3
+
+from .processing import filter_findings_by_repo
+
+CREDENTIAL_ERROR_CODES = {
+    "ExpiredToken",
+    "ExpiredTokenException",
+    "InvalidClientTokenId",
+    "UnrecognizedClientException",
+    "RequestExpired",
+    "AuthFailure",
+}
+
+_MESSAGES = {
+    "ExpiredToken": "credentials expired - paste fresh ones and re-run this environment",
+    "ExpiredTokenException": "credentials expired - paste fresh ones and re-run this environment",
+    "RequestExpired": "credentials expired - paste fresh ones and re-run this environment",
+    "UnrecognizedClientException": "access key not valid in this region",
+    "InvalidClientTokenId": "access key not valid in this region",
+    "AccessDenied": "access denied - the credentials lack the required permission",
+    "AccessDeniedException": "access denied - the credentials lack the required permission",
+    "UnauthorizedException": "access denied - the credentials lack the required permission",
+}
+
+
+class PartialFindingsError(Exception):
+    """Raised when findings pagination fails after at least one page was read.
+
+    Carries what was retrieved so the caller can still write a (marked) report.
+    """
+
+    def __init__(self, findings, cause):
+        super().__init__(str(cause))
+        self.findings = findings
+        self.cause = cause
+
+
+def error_code(exc):
+    """Return the AWS error code for a botocore ClientError, else ''."""
+    response = getattr(exc, "response", None) or {}
+    return response.get("Error", {}).get("Code", "")
+
+
+def is_credential_error(exc):
+    return error_code(exc) in CREDENTIAL_ERROR_CODES
+
+
+def describe_error(exc):
+    """Translate an AWS exception into something a user can act on."""
+    code = error_code(exc)
+    if code in _MESSAGES:
+        return _MESSAGES[code]
+    if type(exc).__name__ == "EndpointConnectionError":
+        return "cannot reach AWS - check the region and network"
+    return str(exc)
+
+
+def make_session(credentials=None, region=None):
+    """Build a session. credentials=None resolves ambiently (CLI only)."""
+    if credentials is None:
+        return boto3.Session(region_name=region) if region else boto3.Session()
+    return boto3.Session(
+        aws_access_key_id=credentials.access_key or None,
+        aws_secret_access_key=credentials.secret_key or None,
+        aws_session_token=credentials.session_token or None,
+        region_name=region or credentials.region or None,
+    )
+
+
+def get_account_id(session):
+    """Resolve the AWS account ID. Raises - the caller decides what that means."""
+    return session.client("sts").get_caller_identity()["Account"]
+
+
+def fetch_findings(session, severities=(), repos=(), statuses=("ACTIVE",), cancel=None):
+    """Fetch ECR package-vulnerability findings.
+
+    Raises PartialFindingsError if pagination fails after at least one page, so a run
+    that loses access mid-fetch can still report what it has.
+    """
+    client = session.client("inspector2")
+    paginator = client.get_paginator("list_findings")
+
+    filter_criteria = {
+        "findingType": [{"comparison": "EQUALS", "value": "PACKAGE_VULNERABILITY"}],
+        "resourceType": [{"comparison": "EQUALS", "value": "AWS_ECR_CONTAINER_IMAGE"}],
+        "findingStatus": [{"comparison": "EQUALS", "value": s} for s in statuses],
+    }
+    if severities:
+        filter_criteria["severity"] = [
+            {"comparison": "EQUALS", "value": s} for s in severities
+        ]
+    # The API ANDs multiple repository values, so only a single repo can be filtered
+    # server-side; more than one is filtered client-side below.
+    if len(repos) == 1:
+        filter_criteria["ecrImageRepositoryName"] = [
+            {"comparison": "EQUALS", "value": repos[0]}
+        ]
+
+    findings = []
+    pages = paginator.paginate(filterCriteria=filter_criteria)
+    try:
+        for page in pages:
+            if cancel and cancel():
+                break
+            findings.extend(page.get("findings", []))
+    except Exception as exc:
+        if findings:
+            raise PartialFindingsError(findings, exc)
+        raise
+
+    if len(repos) > 1:
+        findings = filter_findings_by_repo(findings, repos)
+    return findings
+
+
+def fetch_all_ecr_repos(session):
+    """Return every ECR repository name in the account/region. Raises on failure."""
+    paginator = session.client("ecr").get_paginator("describe_repositories")
+    names = set()
+    for page in paginator.paginate():
+        for repo in page.get("repositories", []):
+            name = repo.get("repositoryName")
+            if name:
+                names.add(name)
+    return names
+
+
+def fetch_ecr_images(session, repo_names, cancel=None, on_error=None):
+    """Fetch image details per repository.
+
+    Per-repository failures are reported through on_error(repo, exc) and skipped, which
+    is what the old bare "except Exception: continue" did - except that a credential
+    failure is re-raised instead of quietly emptying the rest of the report.
+    """
+    client = session.client("ecr")
+    all_images = {}
+    for repo in repo_names:
+        if cancel and cancel():
+            break
+        try:
+            paginator = client.get_paginator("describe_images")
+            images = []
+            for page in paginator.paginate(repositoryName=repo):
+                for img in page.get("imageDetails", []):
+                    digest = img.get("imageDigest")
+                    pushed = img.get("imagePushedAt")
+                    if digest and pushed:
+                        images.append({
+                            "digest": digest,
+                            "tags": img.get("imageTags", []),
+                            "pushed_at": pushed,
+                            "last_pulled": img.get("lastRecordedPullTime"),
+                        })
+            all_images[repo] = images
+        except Exception as exc:
+            if is_credential_error(exc):
+                raise
+            if on_error:
+                on_error(repo, exc)
+    return all_images

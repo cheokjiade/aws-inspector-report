@@ -6,10 +6,16 @@ import os
 import sys
 from datetime import datetime, timezone
 
-import boto3
 import openpyxl
 from openpyxl.styles import Font
 
+from inspector_report.awsapi import (
+    fetch_all_ecr_repos,
+    fetch_ecr_images,
+    fetch_findings,
+    get_account_id,
+    make_session,
+)
 from inspector_report.excel import write_ecr_cleanup_report, write_report
 from inspector_report.history import apply_history, find_history_reports, load_history, read_history_from_report
 from inspector_report.ignore import build_ignore_map, parse_ignore_file, partition_by_ignore
@@ -21,7 +27,6 @@ from inspector_report.processing import (
     build_repo_findings,
     build_repo_summary,
     build_severity_summary,
-    filter_findings_by_repo,
     filter_latest_image_findings,
     get_image_details,
     latest_digests_from_images,
@@ -85,123 +90,25 @@ def parse_args(argv=None):
     return args
 
 
-def get_account_id(region=None):
-    """Fetch the AWS account ID using STS."""
-    kwargs = {}
-    if region:
-        kwargs["region_name"] = region
-    sts = boto3.client("sts", **kwargs)
-    try:
-        return sts.get_caller_identity()["Account"]
-    except Exception:
-        return "unknown"
-
-
-def fetch_all_ecr_repos(region=None):
-    """Return the set of all ECR repository names in the account/region.
-
-    Returns an empty set on error so the caller can fall back to repos derived
-    from findings (fail-open, matching fetch_ecr_images).
-    """
-    kwargs = {}
-    if region:
-        kwargs["region_name"] = region
-    try:
-        ecr = boto3.client("ecr", **kwargs)
-        paginator = ecr.get_paginator("describe_repositories")
-        names = set()
-        for page in paginator.paginate():
-            for repo in page.get("repositories", []):
-                name = repo.get("repositoryName")
-                if name:
-                    names.add(name)
-        return names
-    except Exception:
-        return set()
-
-
-def fetch_ecr_images(repo_names, region=None):
-    """Fetch all image details from ECR for the given repos.
-
-    Returns {repo: [{"digest", "tags", "pushed_at", "last_pulled"}, ...]}.
-    """
-    kwargs = {}
-    if region:
-        kwargs["region_name"] = region
-    ecr = boto3.client("ecr", **kwargs)
-    all_images = {}
-    for repo in repo_names:
-        try:
-            paginator = ecr.get_paginator("describe_images")
-            images = []
-            for page in paginator.paginate(repositoryName=repo):
-                for img in page.get("imageDetails", []):
-                    digest = img.get("imageDigest")
-                    pushed = img.get("imagePushedAt")
-                    if digest and pushed:
-                        images.append({
-                            "digest": digest,
-                            "tags": img.get("imageTags", []),
-                            "pushed_at": pushed,
-                            "last_pulled": img.get("lastRecordedPullTime"),
-                        })
-            all_images[repo] = images
-        except Exception:
-            continue
-    return all_images
-
-
-def fetch_findings(args):
-    """Fetch ECR findings from AWS Inspector v2, returning a flat list."""
-    kwargs = {}
-    if args.region:
-        kwargs["region_name"] = args.region
-
-    client = boto3.client("inspector2", **kwargs)
-    paginator = client.get_paginator("list_findings")
-
-    filter_criteria = {
-        "findingType": [{"comparison": "EQUALS", "value": "PACKAGE_VULNERABILITY"}],
-        "resourceType": [{"comparison": "EQUALS", "value": "AWS_ECR_CONTAINER_IMAGE"}],
-        "findingStatus": [
-            {"comparison": "EQUALS", "value": s} for s in args.status
-        ],
-    }
-
-    if args.severity:
-        filter_criteria["severity"] = [
-            {"comparison": "EQUALS", "value": s} for s in args.severity
-        ]
-
-    # Pass repo filter only for single repo (API uses AND for multiple values).
-    # For multiple repos, filter client-side after fetching.
-    if len(args.repo) == 1:
-        filter_criteria["ecrImageRepositoryName"] = [
-            {"comparison": "EQUALS", "value": args.repo[0]}
-        ]
-
-    findings = []
-    for page in paginator.paginate(filterCriteria=filter_criteria):
-        findings.extend(page.get("findings", []))
-
-    # Client-side repo filter when multiple repos are specified
-    if len(args.repo) > 1:
-        findings = filter_findings_by_repo(findings, args.repo)
-
-    return findings
-
-
 def main():
     args = parse_args()
 
-    account_id = get_account_id(args.region)
+    session = make_session(region=args.region)
+    try:
+        # transitional: Task 7 replaces main() with runner.run()
+        account_id = get_account_id(session)
+    except Exception:
+        # transitional: Task 7 replaces main() with runner.run()
+        account_id = "unknown"
 
     if args.output is None:
         timestamp = datetime.now().strftime("%y%m%d-%H%M")
         args.output = f"{account_id}-inspector-report-{timestamp}.xlsx"
 
     print("Fetching findings from AWS Inspector v2...")
-    raw_findings = fetch_findings(args)
+    raw_findings = fetch_findings(
+        session, severities=args.severity, repos=args.repo, statuses=args.status
+    )
     print(f"Retrieved {len(raw_findings)} findings.")
 
     ignore_map = build_ignore_map(ignore_file=args.ignore_file, ignore_cves=args.ignore_cve)
@@ -232,9 +139,14 @@ def main():
         if args.repo:
             repo_set = set(args.repo)
         else:
-            repo_set = fetch_all_ecr_repos(args.region) | repos_in_findings
+            try:
+                # transitional: Task 7 replaces main() with runner.run()
+                repo_set = fetch_all_ecr_repos(session) | repos_in_findings
+            except Exception:
+                # transitional: Task 7 replaces main() with runner.run()
+                repo_set = set() | repos_in_findings
         print(f"Querying ECR for image details across {len(repo_set)} repos...")
-        ecr_images = fetch_ecr_images(repo_set, args.region)
+        ecr_images = fetch_ecr_images(session, repo_set)
         ecr_latest = latest_digests_from_images(ecr_images)
 
     if not args.skip_latest:
