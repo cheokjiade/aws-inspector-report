@@ -67,6 +67,8 @@ All findings matching the filters.
 4. Severity — `CRITICAL` / `HIGH` / `MEDIUM` / `LOW` / `UNTRIAGED`
 5. First Discovered — date string `YYYY-MM-DD`
 6. Vulnerability ID — CVE ID (e.g., `CVE-2024-1234`) or empty string
+7. Tags — comma-separated image tags for the finding's image, or empty
+8. In Use — `Yes` when Inspector reports `inUseCount > 0`, otherwise `No`
 
 **Ignored Findings sheet columns**
 1. S/N — sequential row number
@@ -83,7 +85,7 @@ Same structure as the main report, but scoped to findings whose image is the lat
 
 **Latest-image filtering rules**
 - For each repository, the latest image is determined by `imagePushedAt` (DESC) from `ecr:DescribeImages`.
-- A finding is included if, and only if, its image digest equals the latest image's digest.
+- A finding is included if its image digest equals the latest image's digest, **or** if Inspector reports the image as currently in use (`inUseCount > 0`). In-use images are included even when a newer image has been pushed, because a running workload is still exposed to their findings.
 - If the latest image in ECR has no Inspector findings (e.g., it was patched and is now clean, or has not yet been scanned), the repository still appears in the `Repository Summary` sheet with a 0 count for every severity. The repository's per-finding sheet is omitted (nothing to list).
 - Repository discovery uses `ecr:DescribeRepositories` to surface even repos that have never had findings; the repo set is the union of `DescribeRepositories` and repositories observed in current Inspector findings (so a `DescribeRepositories` denial degrades to the prior "findings-derived" view rather than crashing).
 - When `--repo` is passed, the explicit list overrides repository discovery — `DescribeRepositories` is not called.
@@ -102,13 +104,17 @@ Same structure as the main report, but scoped to findings whose image is the lat
 Identifies non-latest ECR images that can be deleted to reduce Inspector findings churn.
 
 **Sheets**
-- `Images to Delete` — one row per non-latest image. Columns: Repository, Tags, Digest, Pushed, Last Pulled, Delete Command.
-- `Latest Images` — one row per repository's latest image. Columns: Repository, Tags, Digest, Pushed, Last Pulled. No delete command.
+- `Images to Delete` — one row per image that is neither the latest nor in use. Columns:
+  Repository, Image Tags, Image Digest, Date Pushed, Date Last Pulled, Delete Command.
+- `Retained Images` — one row per image that is kept. Columns: Repository, Image Tags,
+  Image Digest, Date Pushed, Date Last Pulled, Reason. Reason is `Latest`, `In Use`, or
+  `Latest & In Use`.
 
 **Delete command format**
 ```
-aws ecr batch-delete-image --region {region} --repository-name {repo} --image-ids imageDigest={digest}
+aws ecr batch-delete-image --repository-name {repo} --image-ids imageDigest={digest} --region {region}
 ```
+The `--region` flag is omitted entirely when no region is configured.
 
 ## Behavior Rules
 

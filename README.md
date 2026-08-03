@@ -155,7 +155,7 @@ A single run produces up to three Excel workbooks:
 
 - **Severity Summary** — vulnerability counts by severity level and age bracket (< 30 days, 30-60, 60-90, > 90 days)
 - **Repository Summary** — vulnerability counts by ECR repository and severity level
-- **Per-repo sheets** — detailed findings for each repository. Columns: S/N, Title, Remediation, Severity, First Discovered, Vulnerability ID
+- **Per-repo sheets** — detailed findings for each repository. Columns: S/N, Title, Remediation, Severity, First Discovered, Vulnerability ID, Tags, In Use
 - **Ignored Findings** *(only when `--ignore-cve` or `--ignore-file` matches at least one finding)* — flat list of every finding suppressed by the ignore list. Columns: S/N, Repository, Title, Severity, First Discovered, Vulnerability ID, Ignore Reason
 
 ### 2. Latest-image report (`*-inspector-report-*-latest.xlsx`)
@@ -170,8 +170,8 @@ Skip with `--skip-latest`.
 
 Identifies old ECR images that can be deleted to keep Inspector findings current:
 
-- **Images to Delete** — lists each non-latest image with repository name, image tags, image digest, date pushed, date last pulled, and the `aws ecr batch-delete-image` CLI command to delete it
-- **Latest Images** — the latest image per repository (no delete command)
+- **Images to Delete** — every image that is neither the latest nor currently in use, with repository name, image tags, image digest, date pushed, date last pulled, and the `aws ecr batch-delete-image` CLI command to delete it
+- **Retained Images** — images kept because they are the latest and/or in use, with the reason
 
 Skip with `--skip-cleanup`.
 
