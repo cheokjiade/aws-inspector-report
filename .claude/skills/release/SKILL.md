@@ -27,18 +27,24 @@ out with only one platform attached.
    git tag vX.Y.Z
    git push && git push --tags
    ```
-   The tag is what triggers the release-shaped jobs in `.gitlab-ci.yml`
-   (`check:version`, `build:windows`, `checksums`, `release` all gate on
-   `$CI_COMMIT_TAG`) — pushing the commit without the tag runs tests only.
+   `build:windows` and `checksums` already run on every push to the default branch
+   (see their `rules` in `.gitlab-ci.yml`), so pushing the commit without the tag
+   still runs the tests and builds the Windows binary. The tag additionally triggers
+   `check:version`, `publish:windows`, and `release` — those three are tag-only, and
+   nothing gets version-checked, uploaded to the package registry, or turned into a
+   GitLab release without one.
 
 4. **Watch the pipeline: `test:linux`, `check:version`, `build:windows`, `checksums`,
-   `release`.**
+   `publish:windows`, `release`.**
    In that order. `check:version` runs before `build:windows` on purpose — a
    mismatched tag fails in the test stage, before a Windows binary is ever built.
    `build:windows` runs `--selftest` on the fresh `.exe` as part of the job; a bundle
    missing its Tcl/Tk runtime fails there instead of shipping. `checksums` produces
-   `SHA256SUMS.txt` from whatever `artifacts/` actually contains. `release` creates
-   the GitLab release and attaches the Windows exe plus the checksums file.
+   `SHA256SUMS.txt` from whatever `artifacts/` actually contains. `publish:windows`
+   uploads the exe and `SHA256SUMS.txt` to the project's Generic Package Registry.
+   `release` `needs: [publish:windows]` and links to those uploaded files (CI job
+   artifacts expire in 30 days; the package registry doesn't) — it creates the GitLab
+   release and attaches the Windows exe plus the checksums file.
 
 5. **On a Mac, build and publish the macOS artifact.**
    ```
@@ -65,6 +71,12 @@ out with only one platform attached.
   registered runners for either tag go away, the pipeline just sits there waiting for
   a runner that will never pick up the job — check `docs/RUNNERS.md` and the project's
   `Settings > CI/CD > Runners` if a tag pipeline looks stuck rather than red.
+- **A disabled Generic Package Registry fails `publish:windows` with an HTTP 404, and
+  `release` never runs.** `release` `needs: [publish:windows]`, so a tag pipeline goes
+  red at the package stage instead of silently shipping a release with no attached
+  binary — enable the package registry before pushing the first release tag (see
+  `docs/RUNNERS.md`). `scripts/publish-macos.sh` fails the same way, for the same
+  reason, on the manual macOS upload.
 - **The macOS step is manual, and a release with no macOS asset is a release nobody
   published one for.** Nothing in the pipeline blocks on it or reminds you it's
   missing — the GitLab release page will happily show only the Windows exe forever

@@ -228,9 +228,13 @@ def _write_issues_sheet(wb, issues):
 def _save_atomic(wb, output_path):
     """Save to a temp file in the same directory, then move into place.
 
-    A workbook interrupted mid-save would otherwise leave a truncated file carrying a
-    valid -latest.xlsx name, which history silently treats as "no entries" - resetting
-    every first-discovered date for that account.
+    A workbook interrupted mid-save (crash, disk full) never replaces a valid report
+    with a truncated one: the rename is the only step that can make the final path
+    point at the new file, and it only runs after the save completes. A reader for
+    this path therefore always finds either the previous complete report or no file
+    at all - never a half-written one. (A genuinely corrupt -latest.xlsx encountered
+    for some other reason still fails to open; history.py catches that and records
+    history-unreadable rather than treating it as a report with zero entries.)
     """
     directory = os.path.dirname(os.path.abspath(output_path))
     handle, tmp_path = tempfile.mkstemp(suffix=".xlsx", dir=directory)

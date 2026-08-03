@@ -65,8 +65,8 @@ One line each. Line counts from `wc -l inspector_report/*.py inspector_report/gu
 
 ## The GUI layering rule
 
-`state.py`, `worker.py`, and `redact.py` import no `tkinter` and are unit-tested without
-a display (`test_gui_state.py`, `test_gui_worker.py`, `test_gui_persistence.py`,
+`state.py`, `worker.py`, `redact.py`, and `persistence.py` import no `tkinter` and are
+unit-tested without a display (`test_gui_state.py`, `test_gui_worker.py`, `test_gui_persistence.py`,
 `test_gui_selftest.py`). `app.py`, `env_panel.py`, `options_panel.py`, and `log_panel.py`
 are the widget layer: they read and write `state.py` objects and format what's on
 screen, but a decision about what counts as runnable, what a paste means, or when
