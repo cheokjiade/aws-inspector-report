@@ -5,7 +5,7 @@ modules read and write this and nothing else.
 """
 
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 
 from ..credentials import Credentials, parse_credentials_block
@@ -46,7 +46,10 @@ class GlobalOptions:
         """All-selected means no filter at all.
 
         Sending five EQUALS values instead would exclude findings whose label
-        Inspector omits, which the engine maps to UNTRIAGED.
+        Inspector omits, which the engine maps to UNTRIAGED. An empty selection
+        is rejected by validation_errors() rather than handled here - there is
+        no filter value meaning "match nothing", so it would silently widen the
+        report instead of narrowing it.
         """
         if set(self.severities) >= set(SEVERITY_LEVELS):
             return []
@@ -58,7 +61,6 @@ class Environment:
 
     def __init__(self, name):
         self.name = name
-        self.paste_text = ""
         self.credentials = Credentials()
         self.account_id = ""
         self.status = NOT_CONFIGURED
@@ -70,11 +72,10 @@ class Environment:
         self.override_repos = None
         self.override_policy = None
 
-    def apply_paste(self, text, now=None):
+    def apply_paste(self, text):
         """Parse pasted credentials. Returns the parser's warnings."""
         result = parse_credentials_block(text)
         self.credentials = result.credentials
-        self.paste_text = ""     # the parsed fields are the source of truth now
         self.account_id = ""
         self.status = NOT_CONFIGURED
         self.status_detail = ""
@@ -111,9 +112,14 @@ class Environment:
             self.status_detail = "{} report(s)".format(len(result.paths))
 
     def expires_at(self):
-        """Best known expiry: the pasted value, else verification + 2 hours."""
-        if self.credentials.expires_at:
-            return self.credentials.expires_at
+        """Best known expiry: the pasted value, else verification + 2 hours.
+
+        A pasted expiry may arrive without a timezone; assume UTC rather than
+        letting a naive value crash every later comparison.
+        """
+        expiry = self.credentials.expires_at
+        if expiry is not None:
+            return expiry if expiry.tzinfo else expiry.replace(tzinfo=timezone.utc)
         if self.verified_at:
             return self.verified_at + ASSUMED_LIFETIME
         return None
@@ -153,10 +159,16 @@ class SessionState:
 
     def duplicate_environment(self, env):
         """Copy settings, never credentials - a second account needs its own."""
-        copy = self.add_environment("{}-copy".format(env.name))
+        copy = self.add_environment(self._unique_name("{}-copy".format(env.name)))
         copy.override_output_dir = env.override_output_dir
         copy.override_repos = list(env.override_repos) if env.override_repos else None
-        copy.override_policy = env.override_policy
+        copy.override_policy = (
+            replace(env.override_policy,
+                   severities=list(env.override_policy.severities),
+                   statuses=list(env.override_policy.statuses),
+                   ignore_cves=list(env.override_policy.ignore_cves))
+            if env.override_policy else None
+        )
         return copy
 
     def _next_name(self):
@@ -167,6 +179,17 @@ class SessionState:
                 return candidate
         return "environment"
 
+    def _unique_name(self, preferred):
+        """Ensure a name is unique by appending -2, -3, etc. as needed."""
+        taken = {env.name for env in self.environments}
+        if preferred not in taken:
+            return preferred
+        for i in range(2, 1000):
+            candidate = "{}-{}".format(preferred, i)
+            if candidate not in taken:
+                return candidate
+        return preferred
+
     # --- run planning ---
 
     def policy_for(self, env):
@@ -174,6 +197,18 @@ class SessionState:
 
     def output_dir_for(self, env):
         return env.override_output_dir or self.options.output_dir
+
+    def validation_errors(self, env):
+        """Human-readable reasons this environment cannot be run right now."""
+        problems = []
+        policy = self.policy_for(env)
+        if not policy.severities:
+            problems.append("Select at least one severity level.")
+        if not policy.statuses:
+            problems.append("Select at least one finding status.")
+        if not env.credentials.is_complete:
+            problems.append("Paste credentials with an access key, secret key and region.")
+        return problems
 
     def config_for(self, env):
         """Build the RunConfig for one environment.
@@ -203,7 +238,7 @@ class SessionState:
         )
 
     def runnable_environments(self):
-        return [env for env in self.environments if env.can_run()]
+        return [env for env in self.environments if not self.validation_errors(env)]
 
     def refresh_staleness(self, now=None):
         """Flip verified environments to expired. Returns the ones that changed."""

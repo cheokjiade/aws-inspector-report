@@ -231,6 +231,98 @@ def test_different_accounts_in_one_folder_do_not_conflict():
     assert session.duplicate_account_output_conflicts() == []
 
 
+# --- validation ---
+
+def test_empty_severity_selection_is_a_validation_error():
+    session = st.SessionState()
+    env = _verified_env(session)
+    session.options.severities = []
+    assert any("severity" in p.lower() for p in session.validation_errors(env))
+    assert session.runnable_environments() == []
+
+
+def test_empty_status_selection_is_a_validation_error():
+    session = st.SessionState()
+    env = _verified_env(session)
+    session.options.statuses = []
+    assert any("status" in p.lower() for p in session.validation_errors(env))
+
+
+def test_all_severities_selected_is_valid_and_filters_nothing():
+    session = st.SessionState()
+    env = _verified_env(session)
+    assert session.validation_errors(env) == []
+    assert list(session.config_for(env).severities) == []
+
+
+def test_unconfigured_environment_reports_a_credentials_problem():
+    session = st.SessionState()
+    env = session.add_environment("dev")
+    assert any("credential" in p.lower() for p in session.validation_errors(env))
+
+
+# --- credential expiry ---
+
+def test_naive_pasted_expiry_is_treated_as_utc():
+    env = st.SessionState().add_environment("dev")
+    env.apply_paste(COMPLETE_PASTE + "export AWS_CREDENTIAL_EXPIRATION=2026-08-03T13:00:00\n")
+    env.mark_verified("111", NOW)
+    assert env.is_stale(NOW + timedelta(minutes=30)) is False
+    assert env.is_stale(NOW + timedelta(minutes=61)) is True
+
+
+# --- environment lifecycle ---
+
+def test_remove_environment_is_safe_for_missing_and_present():
+    session = st.SessionState()
+    env = _verified_env(session)
+    session.remove_environment(env)
+    assert env not in session.environments
+    # Removing again must not raise
+    session.remove_environment(env)
+
+
+def test_duplicate_environment_copies_settings_but_not_credentials():
+    session = st.SessionState()
+    env = _verified_env(session)
+    env.override_output_dir = "E:/prod"
+    env.override_repos = ["app-a"]
+    copy = session.duplicate_environment(env)
+    assert copy.override_output_dir == "E:/prod"
+    assert copy.override_repos == ["app-a"]
+    assert copy.override_repos is not env.override_repos
+    assert copy.credentials.is_complete is False
+    assert copy.status == st.NOT_CONFIGURED
+    assert copy.account_id == ""
+
+
+def test_duplicate_environment_does_not_share_the_policy_override():
+    session = st.SessionState()
+    env = _verified_env(session)
+    env.override_policy = st.GlobalOptions(history_days=5)
+    copy = session.duplicate_environment(env)
+    copy.override_policy.history_days = 99
+    copy.override_policy.severities.append("EXTRA")
+    assert env.override_policy.history_days == 5
+    assert "EXTRA" not in env.override_policy.severities
+
+
+def test_duplicating_twice_produces_distinct_names():
+    session = st.SessionState()
+    env = _verified_env(session)
+    first = session.duplicate_environment(env)
+    second = session.duplicate_environment(env)
+    assert first.name != second.name
+
+
+def test_refresh_staleness_leaves_a_running_environment_alone():
+    session = st.SessionState()
+    env = _verified_env(session)
+    env.mark_running()
+    assert session.refresh_staleness(NOW + timedelta(hours=3)) == []
+    assert env.status == st.RUNNING
+
+
 # --- helpers ---
 
 class _FakeResult:
