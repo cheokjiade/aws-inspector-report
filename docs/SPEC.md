@@ -1,6 +1,6 @@
 # aws-inspector-report — Specification
 
-Functional specification for the aws-inspector-report CLI. Describes *what* the tool does, independent of implementation. For *how* to use it, see the [README](../README.md). For *how* it was built, see [docs/plans/](plans/).
+Functional specification for the aws-inspector-report CLI. Describes *what* the tool does, independent of implementation. For *how* to use it, see the [README](../README.md). For *how* it was built, see [docs/superpowers/plans/](superpowers/plans/) — `docs/plans/` is the historical record of the pre-refactor monolith and no longer describes the current codebase.
 
 ## Purpose
 
@@ -87,7 +87,7 @@ downstream reading a fixed filename must keep seeing the same path.
 1. S/N — sequential row number
 2. Title — Inspector-provided finding title (typically includes CVE ID and package)
 3. Remediation — recommended fix text from Inspector, or empty
-4. Severity — `CRITICAL` / `HIGH` / `MEDIUM` / `LOW` / `UNTRIAGED`
+4. Severity — `Critical` / `High` / `Medium` / `Low` / `Untriaged` (title case; the internal severity order used throughout this document is `CRITICAL`/`HIGH`/`MEDIUM`/`LOW`/`UNTRIAGED`, but cells themselves are written capitalized)
 5. First Discovered — date string `YYYY-MM-DD`
 6. Vulnerability ID — CVE ID (e.g., `CVE-2024-1234`) or empty string
 7. Tags — comma-separated image tags for the finding's image, or empty
@@ -98,7 +98,7 @@ downstream reading a fixed filename must keep seeing the same path.
 2. Repository — ECR repository name
 3. Title — Inspector-provided finding title
 4. Severity
-5. First Discovered — date string `YYYY-MM-DD` (after history preservation, if applicable)
+5. First Discovered — date string `YYYY-MM-DD`. On the main report this is always the live `firstObservedAt` — the main report has no history step to correct it. On the latest-image report, this reflects history preservation when applicable (see "First-discovered preservation" under the latest-image report below, and [CVE ignore list](#cve-ignore-list)).
 6. Vulnerability ID — CVE ID
 7. Ignore Reason — free-form text from the ignore-file `# reason` annotation, or empty
 
@@ -174,7 +174,7 @@ When `--ignore-cve` and/or `--ignore-file` are supplied, every normalized findin
 **Rules**
 - Comparison is case-insensitive (Inspector returns uppercase; users may type lowercase).
 - A finding without a `Vulnerability ID` (e.g., a generic "Untriaged" entry) is never matched, even if the ignore list contains an empty string.
-- The ignore step runs **after** historical first-discovered preservation, so the `First Discovered` column on the `Ignored Findings` sheet reflects the corrected (oldest known) date, not the live `firstObservedAt`.
+- **This only applies to the latest-image report.** For the latest-image report, the ignore step runs **after** historical first-discovered preservation, so the `First Discovered` column on its `Ignored Findings` sheet reflects the corrected (oldest known) date, not the live `firstObservedAt`. The main report has no history step at all: its findings (including the ones that end up on its `Ignored Findings` sheet) are partitioned by the ignore set immediately after normalizing, so its `First Discovered` column always shows the live `firstObservedAt`.
 - The ignore step runs **before** repository summary construction, so a repo whose only findings are all ignored will appear with 0 counts (consistent with how truly clean repos are surfaced).
 - The ignore set applies identically to both the main report and the latest-image report.
 - Ignore-file format: blank lines and lines starting with `#` are skipped; on a CVE line, anything after `#` is captured as a free-form ignore reason.

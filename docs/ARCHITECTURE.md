@@ -9,17 +9,28 @@ while changing it. For *what* the tool produces, see [docs/SPEC.md](SPEC.md). Fo
 One call drives everything: `RunConfig → runner.run() → RunResult`.
 
 ```
-RunConfig                    runner.run()                      RunResult
-----------                   ------------                      ---------
-credentials, region     ->   1. make_session, get_account_id   paths: []
-severities, repos,           2. fetch_findings (Inspector v2)   counts: {}
-statuses, history_days       3. normalize + partition_by_ignore issues: [Issue, ...]
-ignore_map                   4. ECR sweep (repos, images)       error: str | None
-skip_latest,                 5. build summaries
-skip_cleanup,                6. history.load_history / apply    .ok -> error is None
-allow_unknown_account        7. write up to 3 workbooks
-                              8. return RunResult
+RunConfig                    runner.run()                              RunResult
+----------                   ------------                              ---------
+credentials, region     ->   1. make_session, get_account_id           paths: []
+severities, repos,           2. fetch_findings (Inspector v2)           counts: {}
+statuses, history_days       3. normalize + partition_by_ignore (main)  issues: [Issue, ...]
+ignore_map                   4. ECR sweep (repos, images)               error: str | None
+skip_latest,                 5. build main-report summaries
+skip_cleanup,                6. latest-image: history.load_history /    .ok -> error is None
+allow_unknown_account           apply, then partition_by_ignore again
+                              7. latest-image: build summaries
+                              8. write up to 3 workbooks; return RunResult
 ```
+
+Two different findings lists get partitioned by ignore, at two different points:
+step 3 partitions the main report's findings right after normalizing them - long
+before history ever runs. Step 6 re-derives a separate findings list for the
+latest-image report, applies history to *that* list, and only then partitions it by
+ignore - so for the latest-image report specifically, the order is history before
+ignore, which is what lets its `Ignored Findings` sheet show the history-corrected
+date rather than the live `firstObservedAt`. The main report has no history step at
+all to interact with (`runner.py:150-282`). See
+[docs/SPEC.md](SPEC.md#cve-ignore-list).
 
 - **`RunConfig`** (`runner.py`) is the only way to start a run. Both entry points build
   one: `cli.config_from_args` sets `allow_unknown_account=True`; `gui/state.py`'s
@@ -49,30 +60,44 @@ One line each. Line counts from `wc -l inspector_report/*.py inspector_report/gu
 | `inspector_report/processing.py` | 234 | Pure transforms over findings: normalize, age-bucket, build summaries, latest-image filtering |
 | `inspector_report/ignore.py` | 60 | Parse the CVE ignore file/list and partition findings by it |
 | `inspector_report/awsapi.py` | 219 | Every boto3 call, and nothing else — findings, ECR images/repos, identity |
-| `inspector_report/excel.py` | 244 | Write the three workbook types; atomic save; the `Run Issues` sheet |
+| `inspector_report/excel.py` | 248 | Write the three workbook types; atomic save; the `Run Issues` sheet |
 | `inspector_report/history.py` | 240 | Read past `-latest.xlsx` reports to recover first-discovered dates |
 | `inspector_report/runner.py` | 333 | `run()` — the orchestration and failure-semantics contract described below |
 | `inspector_report/cli.py` | 113 | argparse front end; the only module allowed to `print()` |
-| `inspector_report/gui/state.py` | 378 | `SessionState`, `Environment`, `GlobalOptions` — every GUI decision, Tk-free |
+| `inspector_report/gui/__init__.py` | 1 | Package docstring only — no logic |
+| `inspector_report/gui/state.py` | 393 | `SessionState`, `Environment`, `GlobalOptions` — every GUI decision, Tk-free |
 | `inspector_report/gui/worker.py` | 150 | The one background thread; posts `(kind, payload)` onto a queue, touches no widget |
 | `inspector_report/gui/redact.py` | 53 | Scrub secret values (by exact match) out of log text before it reaches a widget |
 | `inspector_report/gui/persistence.py` | 145 | Save/load session settings to disk — never credentials |
-| `inspector_report/gui/app.py` | 477 | The Tk window: layout, menu, the queue poller, window lifecycle |
+| `inspector_report/gui/app.py` | 477 | The Tk window: layout, menu, the queue poller, window lifecycle; also the one widget-layer carve-out — see below |
 | `inspector_report/gui/env_panel.py` | 584 | Environment list/detail widgets — binds to `state.py`, holds no logic |
 | `inspector_report/gui/options_panel.py` | 190 | Report-options widgets — binds to `GlobalOptions`, holds no logic |
 | `inspector_report/gui/log_panel.py` | 59 | The log pane widget — renders events, holds no decisions |
-| `inspector_report/gui/__main__.py` | 159 | GUI entry point: stdout/stderr shim for a windowed build, `--selftest`, `main()` |
+| `inspector_report/gui/__main__.py` | 192 | GUI entry point: stdout/stderr shim for a windowed build, `--selftest`, `main()` |
 
 ## The GUI layering rule
 
 `state.py`, `worker.py`, `redact.py`, and `persistence.py` import no `tkinter` and are
-unit-tested without a display (`test_gui_state.py`, `test_gui_worker.py`, `test_gui_persistence.py`,
-`test_gui_selftest.py`). `app.py`, `env_panel.py`, `options_panel.py`, and `log_panel.py`
+unit-tested without a display (`test_gui_state.py`, `test_gui_worker.py`, `test_gui_redact.py`,
+`test_gui_persistence.py`). `app.py`, `env_panel.py`, `options_panel.py`, and `log_panel.py`
 are the widget layer: they read and write `state.py` objects and format what's on
 screen, but a decision about what counts as runnable, what a paste means, or when
 credentials go stale belongs in `state.py`, never in a widget module. If you find
 yourself writing `if` around a business rule inside a widget class, that logic is
 misplaced — move it to `gui/state.py` and have the widget call it.
+
+**One documented carve-out:** `app.py`'s **Test connection** handler
+(`_start_test_connection`/`_test_connection_worker`) builds an AWS session, calls
+`awsapi.get_account_id`, translates the error, and spawns its own background thread —
+all AWS I/O and threading that would otherwise belong in `worker.py`/`awsapi.py`
+territory, inside a widget-layer file. This is deliberate, not drift: run orchestration
+(the actual report-generation work) lives entirely in `worker.py`, which still touches
+no widget and stays fully covered by `test_gui_worker.py`. The connection test is a UI
+affordance — "does this pasted credential work?" — not part of a run, has no
+`RunConfig`/`RunResult` shape, and posts its result onto the same queue the real worker
+uses. Don't "fix" this by moving it into `gui/state.py`: `state.py` is Tk-free *and*
+thread-free by design (see the module table above), and starting a background thread is
+squarely a widget-layer/orchestration concern, not a decision `state.py` should own.
 
 ## Invariants
 

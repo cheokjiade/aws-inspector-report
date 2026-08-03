@@ -170,10 +170,13 @@ Add one environment per AWS account, paste the credentials your SSO portal or
 `aws configure export-credentials --format env` gives you into the paste box,
 press **Test connection** to confirm the account, then **Run all**.
 
-- Credentials are held in memory only. They are never written to disk and never
-  appear in the log. Windows clipboard history (Win+V) retains the pasted block
-  outside the application entirely, though - clear it separately if that matters
-  to you.
+- Credentials are held in memory only and never written to disk. The secret key and
+  session token specifically never appear in a repr, a log line, or the saved session
+  file either — they're scrubbed by exact match before any log text is shown or saved.
+  The access key ID and region are not secret and may appear in the log (for example,
+  inside an AWS error message that echoes the access key back). Windows clipboard
+  history (Win+V) retains the pasted block outside the application entirely, though -
+  clear it separately if that matters to you.
 - Environment names, regions, output folders and report options are remembered
   between sessions; credentials are not, so each session starts with a paste.
 - Environments run one at a time. A failure in one does not stop the others.
@@ -187,7 +190,10 @@ The command line is unchanged and remains the right tool for scheduled runs.
 
 Versions live in one place: `inspector_report/__init__.py`.
 
-1. Bump `__version__`, commit, and tag: `git tag v1.2.0 && git push --tags`
+1. Bump `__version__`, commit, tag, and push both the commit and the tag:
+   `git tag v1.2.0 && git push && git push --tags`. Pushing only the tag
+   (`git push --tags` alone) never advances the branch, so the default-branch
+   pipeline rules never fire and the default branch is left behind the release.
 2. The pipeline runs the tests, checks the tag matches `__version__`, builds
    `InspectorReport-1.2.0-windows-x64.exe`, and creates the GitLab release.
 3. On a Mac, build and attach the macOS bundle. This step is order-independent
@@ -197,12 +203,17 @@ Versions live in one place: `inspector_report/__init__.py`.
 
    ```bash
    export GITLAB_PROJECT=team/aws-inspector-report
+   export GITLAB_HOST=https://gitlab.example.com   # your self-hosted GitLab; no default
     export GITLAB_TOKEN=<pat-with-api-scope>
    ./scripts/build-macos.sh
    ./scripts/publish-macos.sh v1.2.0
    ```
 
-   The leading space before the second `export` keeps the token out of shell
+   `GITLAB_HOST` has no default because this design is self-hosted everywhere
+   else it's configured — omitting it doesn't fall back to a sensible default,
+   it's a required variable and the script refuses to run without it.
+
+   The leading space before the third `export` keeps the token out of shell
    history when `HISTCONTROL=ignorespace` (bash) or `setopt HIST_IGNORE_SPACE`
    (zsh) is set.
 
@@ -254,5 +265,5 @@ Skip with `--skip-cleanup`.
 
 ```bash
 pip install pytest pytest-mock
-python -m pytest tests/ -v
+python -m pytest tests/ -q
 ```

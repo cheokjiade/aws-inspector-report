@@ -6,8 +6,8 @@ is enabled; the third does not exist yet and is documented for when it does.
 ## `docker`
 
 - **Executor:** docker.
-- **Used by:** `test:linux`, `check:version`, `checksums`, `publish:windows`,
-  `release`.
+- **Used by:** `test:linux`, `check:invariants`, `check:version`, `checksums`,
+  `publish:windows`, `release`.
 - **What must be installed:** nothing beyond the executor itself — every job
   that uses this tag pins its own `image:` (`python:3.11` or
   `registry.gitlab.com/gitlab-org/release-cli:latest`), so the runner just
@@ -16,10 +16,24 @@ is enabled; the third does not exist yet and is documented for when it does.
   (`Settings > CI/CD > Runners` in the project, or `gitlab-runner verify` on
   the runner host).
 
-**Verify this runner exists before enabling the pipeline.** Without it,
-`test:linux`, `check:version`, `checksums`, `publish:windows`, and `release`
-all sit pending forever, and every merge request blocks on a job that never
-starts.
+**Verify this runner exists before enabling the pipeline.** Every job above uses
+this tag, but not every pipeline runs all of them - a missing runner's actual
+effect depends on which pipeline type is running:
+
+| Pipeline type | Jobs that sit pending without this runner |
+|---|---|
+| Merge request | `test:linux`, `check:invariants` |
+| Branch push (no open MR) | `test:linux`, `check:invariants` |
+| Default branch push | `test:linux`, `check:invariants` |
+| Tag push | `test:linux`, `check:invariants`, `check:version`, `checksums`, `publish:windows`, `release` |
+
+`test:linux` and `check:invariants` have no `rules:` restricting them, so they run -
+and block - on every pipeline type. `check:version`, `publish:windows`, and `release`
+are gated to `if: $CI_COMMIT_TAG` (see `.gitlab-ci.yml`), so they never even start on
+a merge request; a missing runner only blocks them when a tag is pushed. `checksums`
+additionally runs on default-branch pushes (it shares `build:windows`'s rules, which
+also include `$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH`), but not on a merge request or
+an ordinary branch push either.
 
 ### Generic Package Registry must be enabled
 
@@ -87,6 +101,34 @@ import, stay fatal either way.
 Until this runner is registered, macOS binaries are produced by
 `scripts/build-macos.sh` run manually on a developer's Mac, and published to
 the GitLab release with `scripts/publish-macos.sh`.
+
+## Migrating to GitLab
+
+The one-time checklist for standing this project up on a GitLab instance for the
+first time. Order matters: confirming the runners resolve **before** enabling the
+pipeline is what stops a merge request from blocking forever on a job that has
+nowhere to run (see the `docker` runner table above).
+
+1. **Create the GitLab project.**
+2. **Add GitLab as a remote** (keep the existing remote, if any, and add this one
+   alongside it rather than replacing it): `git remote add gitlab <url>`.
+3. **Push all branches and tags:** `git push gitlab --all && git push gitlab --tags`.
+4. **Confirm the `docker` and `windows` runner tags resolve** before doing anything
+   else below - register them if they don't (see the `docker` and `windows` sections
+   above for what each needs installed), and verify with `Settings > CI/CD > Runners`
+   or `gitlab-runner verify` on each runner host. Skipping this step is exactly what
+   leaves a pipeline's jobs sitting pending forever once it's enabled.
+5. **Enable the Package Registry** (`Settings > General > Visibility, project
+   features, permissions > Packages`) - `publish:windows` and `scripts/publish-macos.sh`
+   both depend on it (see "Generic Package Registry must be enabled" above); without
+   it, a tag pipeline goes red at the package stage instead of silently shipping a
+   release with no attached binary.
+6. **Run a trial pipeline on a branch** (a normal push, not yet the default branch)
+   and confirm `test:linux` and `check:invariants` go green, before trusting the
+   pipeline with real work.
+7. **Enable the pipeline on the default branch** once step 6 is green - this is what
+   first triggers `build:windows` and `checksums` on every push to it (see the
+   `docker` runner table above for exactly which jobs run on which pipeline type).
 
 ## Enabling macOS builds later
 

@@ -34,9 +34,12 @@ out with only one platform attached.
    nothing gets version-checked, uploaded to the package registry, or turned into a
    GitLab release without one.
 
-4. **Watch the pipeline: `test:linux`, `check:version`, `build:windows`, `checksums`,
-   `publish:windows`, `release`.**
-   In that order. `check:version` runs before `build:windows` on purpose — a
+4. **Watch the pipeline: `test:linux`, `check:invariants`, `check:version`,
+   `build:windows`, `checksums`, `publish:windows`, `release`.**
+   The first two run in parallel in the test stage; the rest run in that order.
+   `check:invariants` greps for a stray `print()` outside `cli.py` or a stray `boto3`
+   import outside `awsapi.py` (AGENTS.md invariants 2 and 3) and fails the pipeline on
+   a hit. `check:version` runs before `build:windows` on purpose — a
    mismatched tag fails in the test stage, before a Windows binary is ever built.
    `build:windows` runs `--selftest` on the fresh `.exe` as part of the job; a bundle
    missing its Tcl/Tk runtime fails there instead of shipping. `checksums` produces
@@ -47,17 +50,31 @@ out with only one platform attached.
    release and attaches the Windows exe plus the checksums file.
 
 5. **On a Mac, build and publish the macOS artifact.**
-   ```
+   `publish-macos.sh` hard-exits immediately if any of these are unset, so export all
+   three first:
+   ```bash
+   export GITLAB_PROJECT=team/aws-inspector-report
+   export GITLAB_HOST=https://gitlab.example.com   # no default - this instance is self-hosted
+    export GITLAB_TOKEN=<pat-with-api-scope>
    ./scripts/build-macos.sh
    ./scripts/publish-macos.sh vX.Y.Z
    ```
-   This step is manual because this GitLab instance has no macOS runner (see
-   `docs/RUNNERS.md`). It is order-independent with respect to the pipeline: whichever
-   side — the tag pipeline's `release` job or `publish-macos.sh` — creates the GitLab
-   release first, the other one just adds its own asset links to the existing release
-   instead of failing on a 409.
+   The leading space before `GITLAB_TOKEN`'s export keeps the token out of shell
+   history when `HISTCONTROL=ignorespace` (bash) or `setopt HIST_IGNORE_SPACE` (zsh)
+   is set.
 
-6. **Verify the release page lists both artifacts and `SHA256SUMS.txt`.**
+   This step is manual because this GitLab instance has no macOS runner (see
+   `docs/RUNNERS.md`). It is order-independent with respect to the pipeline, and safe
+   to re-run on either side: whichever side — the tag pipeline's `release` job or
+   `publish-macos.sh` — creates the GitLab release first, the other one just adds its
+   own asset links to the existing release. Both sides tell a real 404 (create) apart
+   from a real 200 (attach) apart from anything else (fail loudly, naming the status,
+   rather than guessing), and both delete an existing link with the same name before
+   re-creating it — so re-running either side after a partial failure doesn't 409/400
+   instead of self-healing.
+
+6. **Verify the release page lists all four assets: the Windows `.exe`,
+   `SHA256SUMS.txt`, the macOS `.zip`, and the macOS zip's own `.sha256` file.**
    Nothing upstream of this step checks that both platforms actually landed on the
    same release — that's what this step is for.
 

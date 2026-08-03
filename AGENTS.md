@@ -51,7 +51,8 @@ display is available — expected on a headless build runner, see
 Don't duplicate it here — see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the
 module table, the data flow (`RunConfig → runner.run → RunResult`), and the GUI
 layering rule (`state.py`/`worker.py`/`redact.py` are Tk-free and tested; widget
-modules hold no logic).
+modules hold no logic, with one documented carve-out in `app.py` for the
+**Test connection** button — see ARCHITECTURE.md for why that one belongs there).
 
 ## Conventions
 
@@ -66,10 +67,20 @@ modules hold no logic).
   correctly (see the `hiddenimports` comment in `packaging/inspector-report.spec`) and
   another thing that can silently break the frozen build without breaking `pytest`.
   Build-only tools go in `requirements-build.txt` instead, never `requirements.txt`.
-- **Tests live in `tests/` and mirror module names**: `naming.py` →
-  `test_naming.py`, `runner.py` → `test_runner.py`, `gui/state.py` →
-  `test_gui_state.py`, and so on. Put a new module's tests in the correspondingly
-  named file rather than folding them into an unrelated one.
+- **Tests live in `tests/`, grouped by behavior, not always 1:1 by module.** Most
+  modules do get one same-named file — `naming.py` → `test_naming.py`, `runner.py` →
+  `test_runner.py`, `gui/state.py` → `test_gui_state.py` — but a module with more than
+  one distinct behavior is split across several behavior-named files instead of one
+  large one:
+  - `processing.py` → `test_processor.py` (normalize/age-bucket), `test_builders.py`
+    (the summary builders), and `test_latest_image.py` (latest-image filtering)
+  - `excel.py` → `test_writer.py` (the main/latest report writer) and
+    `test_ecr_cleanup.py` (the cleanup report writer)
+  When adding tests for a module already split this way, put them in whichever
+  existing file matches the behavior, not in a new module-named file that would
+  duplicate coverage. When adding tests for a module that doesn't fit any existing
+  file's behavior, start a new behavior-named file rather than folding them into an
+  unrelated one.
 
 ## Invariants
 
@@ -84,9 +95,14 @@ An agent that breaks one silently breaks a report.
    on another account's identity.
 3. **No `print()` outside `cli.py`.** A frozen windowed GUI build has no console; a
    stray `print()` elsewhere can crash a thread that has no stdout to write to.
-4. **Credentials are never persisted, logged, or placed in a repr.** They are
-   short-lived and pasted by the user; treat every new code path that touches a
-   `Credentials` object as a place a secret could leak until proven otherwise.
+4. **The secret key and session token never appear in a repr, a log line, or the
+   session file.** `Credentials` marks `repr=False` on exactly those two fields, and
+   `gui/redact.py` scrubs them from log/status text by exact match — see
+   `docs/ARCHITECTURE.md` for the module split. The access key ID and region are *not*
+   secret and may legitimately appear in a repr, a log line, or the session file; don't
+   over-scrub them. Credentials are short-lived and pasted by the user, so treat every
+   new code path that touches a `Credentials` object's `secret_key` or `session_token`
+   as a place a secret could leak until proven otherwise.
 5. **The Excel writer and the history reader must agree on sheet names** — both call
    `naming.derive_sheet_name`, in the same iteration order, for exactly this reason.
    Changing sheet-naming logic anywhere but `naming.py` breaks history silently, not
