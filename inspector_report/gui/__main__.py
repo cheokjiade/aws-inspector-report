@@ -63,22 +63,84 @@ def install_stream_shim():
 
 
 def selftest():
-    """Construct and destroy a Tk root, then exit.
+    """Verify this build can do the three things a user needs it to do.
 
-    The build pipeline runs the frozen binary with --selftest: a bundle missing
-    its Tcl/Tk runtime builds cleanly and only fails when a user double-clicks
-    it, which is exactly the failure CI should catch instead.
+    A frozen bundle can be missing a Tcl/Tk runtime, a botocore data file, or
+    the openpyxl writer module and still build cleanly - each failing only when
+    a user reaches that feature. This is the build pipeline's only check on the
+    binary, so it touches all three rather than only the window.
     """
+    import os
+    import tempfile
+
+    # 1. Excel writing - openpyxl's writer module is imported lazily by save(),
+    #    so nothing before this point would notice it missing.
+    try:
+        from datetime import datetime, timezone
+
+        from .. import excel, processing
+
+        finding = {
+            "repo": "selftest",
+            "severity": "HIGH",
+            "title": "selftest",
+            "remediation": "",
+            "first_observed": datetime(2026, 1, 1, tzinfo=timezone.utc),
+            "age_days": 1,
+            "age_bucket": "< 30 days",
+            "vulnerability_id": "CVE-0000-0000",
+        }
+        findings = [finding]
+        directory = tempfile.mkdtemp(prefix="inspector-selftest-")
+        path = os.path.join(directory, "selftest.xlsx")
+        excel.write_report(
+            path,
+            processing.build_severity_summary(findings),
+            processing.build_repo_summary(findings),
+            processing.build_repo_findings(findings),
+        )
+        os.remove(path)
+        os.rmdir(directory)
+    except Exception as exc:
+        sys.stderr.write("selftest failed: cannot write a workbook: {}\n".format(exc))
+        return 1
+
+    # 2. AWS client construction - botocore resolves its service models from
+    #    bundled data files, which PyInstaller can miss. No network call.
+    try:
+        from .. import awsapi
+        from ..credentials import Credentials
+
+        session = awsapi.make_session(
+            Credentials("AKIASELFTEST", "selftest-secret", "", "us-east-1")
+        )
+        session.client("inspector2")
+        session.client("ecr")
+        session.client("sts")
+    except Exception as exc:
+        sys.stderr.write("selftest failed: cannot build AWS clients: {}\n".format(exc))
+        return 1
+
+    # 3. Tk. A build server with no interactive desktop session cannot open a
+    #    display, which says nothing about the bundle - so a missing or broken
+    #    Tcl/Tk is a failure, while an unavailable display is only a warning.
     try:
         import tkinter
+    except Exception as exc:
+        sys.stderr.write("selftest failed: Tk is not in this build: {}\n".format(exc))
+        return 1
 
+    try:
         root = tkinter.Tk()
         root.withdraw()
         root.update_idletasks()
         root.destroy()
-    except Exception as exc:
-        sys.stderr.write("selftest failed: Tk is not usable in this build: {}\n".format(exc))
-        return 1
+    except tkinter.TclError as exc:
+        sys.stderr.write(
+            "selftest: Tk is present but no display is available ({}); "
+            "skipping the window check.\n".format(exc)
+        )
+
     return 0
 
 

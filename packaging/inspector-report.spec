@@ -21,8 +21,10 @@ analysis = Analysis(
     pathex=[ROOT],
     binaries=[],
     datas=[],
-    # botocore loads its service models lazily by name, so PyInstaller's static
-    # analysis does not always see them.
+    # Both modules are imported from code paths PyInstaller's static analysis
+    # does not follow from this entry point: botocore.docs is imported at AWS
+    # client-construction time (deep inside botocore.client), and
+    # openpyxl.cell._writer is imported only when a workbook is saved.
     hiddenimports=["botocore.docs", "openpyxl.cell._writer"],
     hookspath=[],
     runtime_hooks=[],
@@ -57,6 +59,11 @@ if sys.platform == "darwin":
         info_plist={"NSHighResolutionCapable": True},
     )
 else:
+    # No version_file= here, unlike the macOS BUNDLE()'s version=__version__
+    # above: PyInstaller only stamps a Windows version resource from a
+    # separately generated version-info .txt file, not from a plain string.
+    # The .exe's Properties dialog will show no version until one is added -
+    # this is a known gap, not an oversight.
     exe = EXE(
         pyz,
         analysis.scripts,
