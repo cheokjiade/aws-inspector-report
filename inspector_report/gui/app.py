@@ -48,6 +48,7 @@ class InspectorReportApp:
         self._redactor = Redactor()
         self._worker = RunWorker(self.session, self._queue, redactor=self._redactor)
         self._busy = False
+        self._closing = False
         self._save_pending = False
         self._selected_env = None
 
@@ -209,7 +210,16 @@ class InspectorReportApp:
         """Disable every control that a background run or test must own
         exclusively. `cancellable` distinguishes the two things busy can mean:
         Cancel actually stops a run, but there is nothing for it to cancel
-        during a Test connection, so it stays disabled there."""
+        during a Test connection, so it stays disabled there.
+
+        Once shutdown is committed (self._closing), never re-enable anything:
+        the close-time wait pumps the Tk event loop, so an EVENT_RUN_FINISHED
+        or test-connection result arriving mid-wait would otherwise call this
+        with busy=False and let a click start new work while the window is on
+        its way down.
+        """
+        if self._closing:
+            busy, cancellable = True, False
         self._busy = busy
         state = tk.DISABLED if busy else tk.NORMAL
         self._run_all_btn.configure(state=state)
@@ -409,6 +419,13 @@ class InspectorReportApp:
     # --- lifecycle ---
 
     def _on_close(self):
+        # root.update() below re-enters the Tk event loop, including a second
+        # WM_DELETE_WINDOW or File>Exit click - both are bound to this same
+        # handler. Without this guard the nested call would run to completion
+        # and destroy() the root, and the outer call would then resume and
+        # call destroy() again on an already-destroyed application.
+        if self._closing:
+            return
         if self._worker.is_running():
             if not messagebox.askokcancel(
                 "Quit",
@@ -416,6 +433,9 @@ class InspectorReportApp:
                 "environment's report will still finish writing before the window closes."
             ):
                 return
+            # Shutdown is committed from here: the wait loop pumps the event
+            # loop, so this flag is what keeps a re-entrant call above a no-op.
+            self._closing = True
             self._worker.cancel()
             self._log_line("", "Cancelling before exit...", level="warning")
             # A single 30-second join() blocks this thread - which is also the
@@ -434,6 +454,10 @@ class InspectorReportApp:
                     "The current environment is still writing its report. "
                     "Quit anyway? The write may be interrupted."
                 ):
+                    # Backing out: the window stays open and keeps running
+                    # normally, so un-commit the shutdown - a later close
+                    # attempt must prompt again, not silently no-op forever.
+                    self._closing = False
                     return
         self._save_now()
         # Cancel the two recurring after() loops before destroying the root:
