@@ -8,7 +8,7 @@ from report import (
 )
 
 
-def _make_finding(repo, image_hash, pushed_at, severity="HIGH"):
+def _make_finding(repo, image_hash, pushed_at, severity="HIGH", in_use_count=0, tags=None):
     """Create a minimal raw Inspector finding with ECR image details."""
     return {
         "severity": severity,
@@ -20,6 +20,8 @@ def _make_finding(repo, image_hash, pushed_at, severity="HIGH"):
                     "repositoryName": repo,
                     "imageHash": image_hash,
                     "pushedAt": pushed_at,
+                    "inUseCount": in_use_count,
+                    "imageTags": tags or [],
                 }
             }
         }],
@@ -214,6 +216,36 @@ def test_latest_digests_from_images():
 def test_latest_digests_from_images_empty():
     assert latest_digests_from_images({}) == {}
     assert latest_digests_from_images({"app-a": []}) == {}
+
+
+def test_includes_in_use_image_even_when_not_latest():
+    """In-use images should be reported even if a newer image has been pushed."""
+    old = datetime(2024, 1, 1, tzinfo=timezone.utc)
+    new = datetime(2024, 6, 1, tzinfo=timezone.utc)
+    findings = [
+        _make_finding("app-a", "sha256:running", old, in_use_count=3),
+        _make_finding("app-a", "sha256:newest", new),
+    ]
+    ecr_latest = {"app-a": "sha256:newest"}
+    result = filter_latest_image_findings(findings, ecr_latest)
+    hashes = {_get_hash(f) for f in result}
+    assert "sha256:running" in hashes
+    assert "sha256:newest" in hashes
+
+
+def test_includes_in_use_image_when_repo_excluded_by_ecr_mismatch():
+    """Even when the repo's Inspector-latest differs from ECR-latest, an in-use
+    image in that repo should still be reported."""
+    pushed = datetime(2024, 6, 1, tzinfo=timezone.utc)
+    findings = [
+        _make_finding("app-a", "sha256:inspector_latest", pushed),
+        _make_finding("app-a", "sha256:still_running", pushed, in_use_count=1),
+    ]
+    ecr_latest = {"app-a": "sha256:something_newer"}
+    result = filter_latest_image_findings(findings, ecr_latest)
+    hashes = {_get_hash(f) for f in result}
+    assert "sha256:still_running" in hashes
+    assert "sha256:inspector_latest" not in hashes
 
 
 def _get_repo(finding):

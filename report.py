@@ -408,11 +408,11 @@ def latest_digests_from_images(all_images):
 
 
 def filter_latest_image_findings(raw_findings, ecr_latest=None):
-    """Return only findings for the latest (most recently pushed) image per repo.
+    """Return findings for the latest (most recent) OR currently in-use images.
 
     If ecr_latest is provided (dict of repo -> imageDigest), only include
-    findings for repos where the latest Inspector image matches the latest
-    ECR image.  A mismatch means the actual latest ECR image has no findings.
+    'latest' findings for repos where the latest Inspector image matches the
+    latest ECR image. In-use images are always included regardless of push order.
     """
     # Track the latest pushedAt per repo
     latest_by_repo = {}  # repo -> (pushedAt, imageHash)
@@ -429,20 +429,23 @@ def filter_latest_image_findings(raw_findings, ecr_latest=None):
         if current is None or pushed_at > current[0]:
             latest_by_repo[repo] = (pushed_at, image_hash)
 
-    # Exclude repos where Inspector's latest image doesn't match ECR's actual latest
+    # Exclude latest-image entries where Inspector's latest differs from ECR's
     if ecr_latest:
         for repo in list(latest_by_repo.keys()):
             ecr_digest = ecr_latest.get(repo)
             if ecr_digest and latest_by_repo[repo][1] != ecr_digest:
                 del latest_by_repo[repo]
 
-    # Filter findings to only those matching the latest image per repo
+    # Filter findings: keep if it's the valid latest image OR it's currently in use
     result = []
     for f in raw_findings:
         details = _get_image_details(f)
         repo = details.get("repositoryName")
         image_hash = details.get("imageHash")
-        if repo in latest_by_repo and latest_by_repo[repo][1] == image_hash:
+        in_use = details.get("inUseCount", 0) > 0
+
+        is_latest = repo in latest_by_repo and latest_by_repo[repo][1] == image_hash
+        if is_latest or in_use:
             result.append(f)
     return result
 
@@ -551,10 +554,12 @@ def normalize_findings(raw_findings: list) -> list:
         remediation = "\n".join(remediation_parts)
 
         repo = ""
+        details = {}
         for resource in f.get("resources", []):
-            details = resource.get("details", {}).get("awsEcrContainerImage", {})
-            if details.get("repositoryName"):
-                repo = details["repositoryName"]
+            d = resource.get("details", {}).get("awsEcrContainerImage", {})
+            if d.get("repositoryName"):
+                repo = d["repositoryName"]
+                details = d
                 break
         if not repo:
             repo = "(unknown)"
@@ -572,6 +577,8 @@ def normalize_findings(raw_findings: list) -> list:
             "age_days": days_old,
             "age_bucket": age_bucket(days_old),
             "vulnerability_id": vulnerability_id,
+            "in_use": details.get("inUseCount", 0) > 0,
+            "tags": details.get("imageTags", []),
         })
     return results
 
@@ -703,7 +710,7 @@ def write_report(
             counter += 1
         used_sheet_names.add(sheet_name)
         ws = wb.create_sheet(sheet_name)
-        repo_headers = ["S/N", "Title", "Remediation", "Severity", "First Discovered", "Vulnerability ID"]
+        repo_headers = ["S/N", "Title", "Remediation", "Severity", "First Discovered", "Vulnerability ID", "Tags", "In Use"]
         ws.append(repo_headers)
         for col in range(1, len(repo_headers) + 1):
             _bold(ws, 1, col)
@@ -715,6 +722,8 @@ def write_report(
                 f["severity"].capitalize(),
                 f["first_observed"].strftime("%Y-%m-%d"),
                 f.get("vulnerability_id", ""),
+                ", ".join(f.get("tags", [])) if f.get("tags") else "",
+                "Yes" if f.get("in_use") else "No",
             ])
         ws.freeze_panes = "A2"
 
@@ -740,8 +749,10 @@ def write_report(
     wb.save(output_path)
 
 
-def write_ecr_cleanup_report(output_path, all_images, latest_digests, region=None):
-    """Write an ECR image cleanup report with images to delete and latest images."""
+def write_ecr_cleanup_report(output_path, all_images, latest_digests, in_use_digests=None, region=None):
+    """Write an ECR image cleanup report with images to delete and retained images."""
+    if in_use_digests is None:
+        in_use_digests = set()
     wb = openpyxl.Workbook()
 
     region_flag = f" --region {region}" if region else ""
@@ -759,7 +770,7 @@ def write_ecr_cleanup_report(output_path, all_images, latest_digests, region=Non
         latest_digest = latest_digests.get(repo)
         old_images = [
             img for img in all_images[repo]
-            if img["digest"] != latest_digest
+            if img["digest"] != latest_digest and img["digest"] not in in_use_digests
         ]
         old_images.sort(key=lambda img: img["pushed_at"], reverse=True)
         for img in old_images:
@@ -772,10 +783,10 @@ def write_ecr_cleanup_report(output_path, all_images, latest_digests, region=Non
 
     ws1.freeze_panes = "A2"
 
-    # --- Sheet 2: Latest Images ---
-    ws2 = wb.create_sheet("Latest Images")
+    # --- Sheet 2: Retained Images ---
+    ws2 = wb.create_sheet("Retained Images")
     headers2 = ["Repository", "Image Tags", "Image Digest", "Date Pushed",
-                "Date Last Pulled"]
+                "Date Last Pulled", "Reason"]
     ws2.append(headers2)
     for col in range(1, len(headers2) + 1):
         _bold(ws2, 1, col)
@@ -783,12 +794,16 @@ def write_ecr_cleanup_report(output_path, all_images, latest_digests, region=Non
     for repo in sorted(all_images.keys()):
         latest_digest = latest_digests.get(repo)
         for img in all_images[repo]:
+            reasons = []
             if img["digest"] == latest_digest:
+                reasons.append("Latest")
+            if img["digest"] in in_use_digests:
+                reasons.append("In Use")
+            if reasons:
                 tags = ", ".join(img["tags"]) if img["tags"] else "(untagged)"
                 pushed_str = img["pushed_at"].strftime("%Y-%m-%d %H:%M:%S") if img["pushed_at"] else ""
                 pulled_str = img["last_pulled"].strftime("%Y-%m-%d %H:%M:%S") if img["last_pulled"] else ""
-                ws2.append([repo, tags, img["digest"], pushed_str, pulled_str])
-                break
+                ws2.append([repo, tags, img["digest"], pushed_str, pulled_str, " & ".join(reasons)])
 
     ws2.freeze_panes = "A2"
 
@@ -864,14 +879,20 @@ def main():
         print(f"Latest-image report written to: {latest_output} "
               f"({len(latest_findings)} active, {len(latest_ignored)} ignored)")
 
+    in_use_digests = set()
+    for f in raw_findings:
+        d = _get_image_details(f)
+        if d.get("inUseCount", 0) > 0 and d.get("imageHash"):
+            in_use_digests.add(d["imageHash"])
+
     if not args.skip_cleanup:
         cleanup_output = args.output.replace(".xlsx", "-ecr-cleanup.xlsx")
-        write_ecr_cleanup_report(cleanup_output, ecr_images, ecr_latest, args.region)
+        write_ecr_cleanup_report(cleanup_output, ecr_images, ecr_latest, in_use_digests, args.region)
         total_old = sum(
-            sum(1 for img in imgs if img["digest"] != ecr_latest.get(repo))
+            sum(1 for img in imgs if img["digest"] != ecr_latest.get(repo) and img["digest"] not in in_use_digests)
             for repo, imgs in ecr_images.items()
         )
-        print(f"ECR cleanup report written to: {cleanup_output} ({total_old} old images across {len(ecr_images)} repos)")
+        print(f"ECR cleanup report written to: {cleanup_output} ({total_old} old/idle images across {len(ecr_images)} repos)")
 
 
 if __name__ == "__main__":

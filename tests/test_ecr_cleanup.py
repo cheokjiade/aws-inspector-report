@@ -28,7 +28,7 @@ def test_cleanup_report_separates_latest_and_old(tmp_path):
 
     wb = openpyxl.load_workbook(output)
     assert "Images to Delete" in wb.sheetnames
-    assert "Latest Images" in wb.sheetnames
+    assert "Retained Images" in wb.sheetnames
 
     # Images to Delete should have 2 old images (not the latest)
     ws_delete = wb["Images to Delete"]
@@ -39,8 +39,8 @@ def test_cleanup_report_separates_latest_and_old(tmp_path):
     assert "sha256:old2" in digests
     assert "sha256:latest" not in digests
 
-    # Latest Images should have 1 row
-    ws_latest = wb["Latest Images"]
+    # Retained Images should have 1 row
+    ws_latest = wb["Retained Images"]
     latest_rows = list(ws_latest.iter_rows(min_row=2, values_only=True))
     assert len(latest_rows) == 1
     assert latest_rows[0][2] == "sha256:latest"
@@ -114,8 +114,8 @@ def test_cleanup_report_latest_has_no_delete_command(tmp_path):
     write_ecr_cleanup_report(output, all_images, latest_digests)
 
     wb = openpyxl.load_workbook(output)
-    # Latest Images sheet should have no delete command column
-    ws = wb["Latest Images"]
+    # Retained Images sheet should have no delete command column
+    ws = wb["Retained Images"]
     headers = [cell.value for cell in ws[1]]
     assert "Delete Command" not in headers
 
@@ -149,9 +149,62 @@ def test_cleanup_report_multiple_repos(tmp_path):
     assert "repo-a" in repos
     assert "repo-b" in repos
 
-    ws_latest = wb["Latest Images"]
+    ws_latest = wb["Retained Images"]
     latest_rows = list(ws_latest.iter_rows(min_row=2, values_only=True))
     assert len(latest_rows) == 2
+
+
+def test_cleanup_report_excludes_in_use_from_delete(tmp_path):
+    """An in-use image must not appear in 'Images to Delete' even if it's old."""
+    all_images = {
+        "app-a": [
+            _img("sha256:old_running", ["v1"], datetime(2024, 1, 1, tzinfo=timezone.utc)),
+            _img("sha256:old_idle", ["v2"], datetime(2024, 2, 1, tzinfo=timezone.utc)),
+            _img("sha256:latest", ["v3"], datetime(2024, 6, 1, tzinfo=timezone.utc)),
+        ],
+    }
+    latest_digests = {"app-a": "sha256:latest"}
+    in_use_digests = {"sha256:old_running"}
+    output = str(tmp_path / "cleanup.xlsx")
+    write_ecr_cleanup_report(output, all_images, latest_digests, in_use_digests)
+
+    wb = openpyxl.load_workbook(output)
+    delete_digests = [r[2] for r in wb["Images to Delete"].iter_rows(min_row=2, values_only=True)]
+    assert "sha256:old_running" not in delete_digests
+    assert "sha256:old_idle" in delete_digests
+    assert "sha256:latest" not in delete_digests
+
+
+def test_cleanup_report_retained_sheet_reason_column(tmp_path):
+    """Retained Images sheet must show Latest, In Use, and combined reasons."""
+    all_images = {
+        "app-a": [
+            _img("sha256:running_only", ["v1"], datetime(2024, 1, 1, tzinfo=timezone.utc)),
+            _img("sha256:latest_and_running", ["v2"], datetime(2024, 6, 1, tzinfo=timezone.utc)),
+        ],
+        "app-b": [
+            _img("sha256:latest_only", ["v1"], datetime(2024, 6, 1, tzinfo=timezone.utc)),
+        ],
+    }
+    latest_digests = {"app-a": "sha256:latest_and_running", "app-b": "sha256:latest_only"}
+    in_use_digests = {"sha256:running_only", "sha256:latest_and_running"}
+    output = str(tmp_path / "cleanup.xlsx")
+    write_ecr_cleanup_report(output, all_images, latest_digests, in_use_digests)
+
+    wb = openpyxl.load_workbook(output)
+    ws = wb["Retained Images"]
+    headers = [c.value for c in ws[1]]
+    assert "Reason" in headers
+    reason_idx = headers.index("Reason")
+    digest_idx = headers.index("Image Digest")
+
+    reasons_by_digest = {
+        row[digest_idx]: row[reason_idx]
+        for row in ws.iter_rows(min_row=2, values_only=True)
+    }
+    assert reasons_by_digest["sha256:running_only"] == "In Use"
+    assert reasons_by_digest["sha256:latest_and_running"] == "Latest & In Use"
+    assert reasons_by_digest["sha256:latest_only"] == "Latest"
 
 
 def test_cleanup_report_last_pulled_shown(tmp_path):

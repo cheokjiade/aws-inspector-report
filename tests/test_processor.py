@@ -166,3 +166,36 @@ def test_normalize_vulnerability_id_missing_field_becomes_empty_string():
     # No packageVulnerabilityDetails at all
     result = normalize_findings(raw)
     assert result[0]["vulnerability_id"] == ""
+
+
+def test_normalize_in_use_and_tags_populated():
+    raw = [make_finding()]
+    raw[0]["resources"][0]["details"]["awsEcrContainerImage"].update({
+        "inUseCount": 5,
+        "imageTags": ["v1.2.3", "prod"],
+    })
+    result = normalize_findings(raw)
+    assert result[0]["in_use"] is True
+    assert result[0]["tags"] == ["v1.2.3", "prod"]
+
+
+def test_normalize_in_use_defaults_to_false():
+    raw = [make_finding()]  # no inUseCount, no imageTags
+    result = normalize_findings(raw)
+    assert result[0]["in_use"] is False
+    assert result[0]["tags"] == []
+
+
+def test_normalize_in_use_unaffected_by_trailing_non_ecr_resource():
+    """Regression: a trailing non-ECR resource must not shadow the ECR details
+    that populate in_use/tags."""
+    raw = [make_finding()]
+    raw[0]["resources"][0]["details"]["awsEcrContainerImage"].update({
+        "inUseCount": 2,
+        "imageTags": ["live"],
+    })
+    # Add a second resource with no awsEcrContainerImage block at all
+    raw[0]["resources"].append({"type": "OTHER", "details": {}})
+    result = normalize_findings(raw)
+    assert result[0]["in_use"] is True
+    assert result[0]["tags"] == ["live"]
