@@ -28,9 +28,10 @@ binaries, and repository-level guidance so agents can work on this codebase effe
 - Multiple environments configured and run sequentially in one session.
 - Global report options with a defined set of per-environment overrides.
 - Restructuring `report.py` into an `inspector_report` package shared by GUI and CLI.
-- Converting today's silent fail-open AWS error handling into explicit warnings and
-  hard failures (see [Failure semantics](#failure-semantics)) — a deliberate behaviour
-  change, because a GUI's green "done" badge hides the tells a CLI user would notice.
+- Converting today's *silent* fail-open AWS error handling into *loud* degradation (see
+  [Failure semantics](#failure-semantics)): the reports are still written from whatever
+  data was gathered, but every gap is recorded in the log, in the environment status, in
+  a `Run Issues` sheet inside the affected workbook, and in the CLI exit code.
 - A `.gitlab-ci.yml` that tests on Linux and builds unsigned Windows `.exe` and macOS
   `.app` artifacts on self-managed runners.
 - `AGENTS.md`, a rewritten `CLAUDE.md`, `docs/ARCHITECTURE.md`, and one release skill.
@@ -39,7 +40,8 @@ binaries, and repository-level guidance so agents can work on this codebase effe
 
 - Changing what the reports contain. Sheets, columns, filtering, history preservation
   and the ignore list behave as specified in [SPEC.md](../../SPEC.md), except for the
-  two corrections in [Defects fixed en route](#defects-fixed-en-route).
+  two corrections in [Defects fixed en route](#defects-fixed-en-route) and the new
+  conditional `Run Issues` sheet.
 - Code signing and notarization (artifacts ship unsigned; documented workaround).
 - Parallel execution of environments.
 - Storing credentials on disk, in any form.
@@ -58,7 +60,7 @@ binaries, and repository-level guidance so agents can work on this codebase effe
 | Options scope | Global options with an enumerated set of per-environment overrides | Severity/ignore policy is usually shared; output folder, region and repo filter are account-specific |
 | Execution | Sequential, one worker thread, one run at a time | Shared AWS rate limits, readable log, trivial cancel |
 | Code layout | Split into an `inspector_report` package | GUI and CLI share one engine; smaller files are easier for humans and agents |
-| AWS errors | Credential/permission errors always raise; per-repo errors degrade with a warning event | A GUI hides the "0 repos" tells that make fail-open survivable on a CLI |
+| AWS errors | Write the partial report, record every gap as an issue | Losing an hour of gathered findings helps nobody; an unmarked partial report helps nobody either |
 | Artifacts | Unsigned one-file `.exe` and `ditto`-zipped `.app` | No certificates to manage; internal distribution |
 | CI | Self-managed GitLab runners selected by tag | PyInstaller cannot cross-compile |
 
@@ -71,7 +73,7 @@ RunConfig(name, credentials, region, output_dir, output_name, severities, repos,
           statuses, history_days, ignore_map, skip_latest, skip_cleanup)
         │
         ▼
-runner.run(config, progress, cancel) ──► RunResult(paths, counts, warnings, errors)
+runner.run(config, progress, cancel) ──► RunResult(paths, counts, issues, error)
         │            │
         │            └─ progress(Event(env, phase, level, message))
         │                 CLI  → stdout (same lines as today)
@@ -106,9 +108,9 @@ awsapi.make_session(credentials, region) → boto3.Session   (session is mandato
 | `inspector_report/awsapi.py` | Session construction and the four AWS calls, with typed error handling. The only module importing boto3. | boto3 |
 | `inspector_report/processing.py` | `normalize_findings`, `age_bucket`, summaries, grouping, latest-image filtering, the multi-repo client-side filter. Pure. | — |
 | `inspector_report/naming.py` | `derive_output_paths(base)`, `derive_sheet_name`, and the history filename pattern. The single source of truth for every generated name. | — |
-| `inspector_report/history.py` | Past `-latest.xlsx` discovery, reading, merging, applying. | openpyxl, naming |
+| `inspector_report/history.py` | Past `-latest.xlsx` discovery, reading, merging, applying; skips reports marked untrustworthy. | openpyxl, naming |
 | `inspector_report/ignore.py` | Ignore-file parsing, `build_ignore_map`, `partition_by_ignore`. | — |
-| `inspector_report/excel.py` | `write_report`, `write_ecr_cleanup_report`. | openpyxl, naming |
+| `inspector_report/excel.py` | `write_report`, `write_ecr_cleanup_report`, the conditional `Run Issues` sheet. Writes atomically. | openpyxl, naming |
 | `inspector_report/runner.py` | Orchestration currently in `main()`, emitting progress events. | all of the above |
 | `inspector_report/cli.py` | argparse → `RunConfig`; progress → stdout; exit codes. | runner |
 | `inspector_report/gui/state.py` | Session model: environments, statuses, global options, overrides. Plain Python. | runner |
@@ -144,23 +146,57 @@ expires mid-run therefore produces a plausible-looking but wrong report: missing
 the cleanup sheet, no clean-repo zero-rows, and latest-image filtering silently falling
 back to "keep everything" (`report.py:434-437`).
 
-The package replaces this with three tiers:
+The package keeps degrading rather than aborting — a run that dies at minute 40 of a
+45-minute sweep should still hand over what it found — but nothing degrades silently.
+Every gap becomes an `Issue(phase, scope, code, message)` on the `RunResult`.
 
 | Tier | Conditions | Behaviour |
 |---|---|---|
-| **Fatal** | `ExpiredToken*`, `UnrecognizedClientException`, `InvalidClientTokenId`, `AccessDenied*`, `EndpointConnectionError`, incomplete credentials | Raise. The runner ends that environment as `failed` with a translated message. Other environments still run. |
-| **Warning** | Per-repo errors that are genuinely local (`RepositoryNotFoundException`, throttling after retries) | Emit a `warning` progress event naming the repo; continue. The environment ends as `done with N warnings`, never a silent `done`. |
-| **Silent** | Nothing | — |
+| **Fatal** | Failure before any findings exist: STS identity resolution, or `list_findings` failing on its first page. Also incomplete credentials. | No report is written — there is nothing to salvage. Environment ends `failed`. Other environments still run. |
+| **Degraded** | Any failure after data exists: token expiry mid-sweep, `DescribeRepositories` denied, `DescribeImages` failing for some repos, `list_findings` dying after page *n*, an unreadable history file. | Record an issue, continue, write every report that can be written. Environment ends `completed with issues`. |
+| **Silent** | Nothing. | — |
 
-`get_account_id` failure is fatal for the environment. Its current `"unknown"` fallback
-is doubly harmful once environments multiply: the history regex requires digits
+STS failure is fatal rather than degraded because it happens before any work: the current
+`"unknown"` fallback (`report.py:328-331`) means the history regex stops matching
 (`report.py:19-21`) so history silently switches off, and two environments failing STS in
-the same minute write to the same filename. The CLI keeps the legacy fallback behind a
-warning for backwards compatibility; the GUI never uses it.
+the same minute write to the same filename. Nothing is lost by stopping there. The CLI
+keeps the legacy `"unknown"` fallback behind a prominent warning for backwards
+compatibility; the GUI never uses it.
 
-**Exit codes:** `cli.main()` returns `1` when `RunResult.errors` is non-empty and
-re-raises on a total failure, preserving today's "scheduled task sees a non-zero exit"
-behaviour that would otherwise be lost when `main()` stops letting exceptions propagate.
+### Recording the gaps
+
+Issues surface in four places, so a report that outlives the session still carries them:
+
+1. **Log** — a `warning`/`error` progress event as it happens, plus a per-environment
+   summary at the end of the run.
+2. **Environment status** — `completed with issues (3)`, distinct from `done`, with the
+   issue list in the detail pane.
+3. **A `Run Issues` sheet** written into each affected workbook when the run had issues,
+   following the same conditional-sheet pattern as `Ignored Findings`. Columns: S/N,
+   Time (UTC), Phase, Scope (repository or API), Message, Effect on this report. Row 1
+   carries a summary cell: `PARTIAL REPORT — N issue(s); see below` and a
+   `Trustworthy for history: Yes/No` marker.
+4. **CLI exit code** — `0` clean, `2` completed with issues, `1` failed. Documented in
+   the README as a deliberate change: scheduled runs that used to pass silently while
+   producing partial reports will now be visibly yellow.
+
+### Degraded reports and history
+
+A partial `-latest.xlsx` is not just an output, it is the *input* to the next run's
+history lookup, so it needs to be refusable by machine and not only by a human.
+
+When ECR data is incomplete, `filter_latest_image_findings` falls back to keeping every
+image's findings (`report.py:434-437`), so the report can contain entries from images
+that are no longer current. Inheriting those `(repo, title)` keys as history would keep
+stale first-discovered dates alive indefinitely.
+
+Therefore: any issue that changes *which findings appear* — incomplete ECR image data,
+truncated findings pagination — sets `Trustworthy for history: No`. Issues that do not
+(a single unreadable historical file, a repo missing from `DescribeRepositories` when
+`--repo` was explicit) leave it `Yes`. `read_history_from_report` checks the marker and
+skips a report marked `No`, emitting an issue of its own so the skip is visible rather
+than mysterious. Reports written before this marker existed have no `Run Issues` sheet
+and are treated as trustworthy, exactly as today.
 
 ## Credential parsing
 
@@ -256,7 +292,7 @@ not_configured ──paste+test──► verified ──expiry/timer──► ex
                               run │                    re-paste
                                   ▼                         │
                                running ──► done ◄───────────┘
-                                  ├──────► done_with_warnings
+                                  ├──────► completed_with_issues (n)
                                   └──────► failed
 ```
 
@@ -287,7 +323,10 @@ environment whose known remaining lifetime is under 15 minutes, the app warns in
   (`report.py:110-111`), every first-discovered date for that account would silently
   reset to "today" on the next run.
 - A failure in one environment never aborts the others. The run ends with a summary:
-  `2 succeeded, 1 failed (staging: expired credentials)`.
+  `1 clean, 1 completed with issues (prod: 3), 1 failed (staging: expired credentials)`.
+- An environment that ends `completed with issues` still lists its written files, with
+  the issue count next to them, so it is obvious the workbook is partial before anyone
+  opens it.
 - The log pane drains at most 200 events per tick and keeps the last 10,000 lines.
 
 ### Error translation
@@ -451,8 +490,9 @@ Written last, so it documents what was actually built.
 | `credentials.py` | Unit tests for every paste dialect, quoting, CRLF, partial and malformed input, warning emission, and the `AWS_PROFILE` case |
 | `naming.py` | Output-path derivation (including `myreport`, `a.xlsx.xlsx`, uniquifiers), sheet-name truncation/collision/sanitisation, history filename round-trip |
 | `processing.py`, `ignore.py`, `history.py`, `excel.py` | Existing tests, moved and re-imported |
-| `awsapi.py` | Stub-session tests asserting the three error tiers: expiry raises, repo-not-found warns, and no function reaches for an ambient session |
-| `runner.py` | Fake session plus a recording progress callback; asserts phase order, per-environment isolation, cancel between pages and repos, warning propagation, and exit-code mapping |
+| `awsapi.py` | Stub-session tests asserting the error tiers: pre-data failures raise, post-data failures yield issues, and no function reaches for an ambient session |
+| `runner.py` | Fake session plus a recording progress callback; asserts phase order, per-environment isolation, cancel between pages and repos, issue propagation, exit-code mapping, and that a mid-sweep expiry still writes the reports it can |
+| Degraded output | A run with ECR failures writes a `Run Issues` sheet marked `Trustworthy for history: No`; the history reader skips that file and raises its own issue; a clean report round-trips as history unchanged |
 | `gui/state.py` | Headless tests for the state machine, expiry transitions, override resolution, run eligibility, same-account/same-folder detection, and a persistence round-trip asserting no secret is serialised |
 | Frozen binary | `--selftest` executed in both build jobs |
 | Tk widgets | Not unit-tested |
@@ -484,9 +524,10 @@ Each phase ends with a green test suite and is reviewable on its own.
    (`processing`, `history`, `ignore`, `excel`, `awsapi`); move tests and retarget mock
    paths; fix the two defects in [Defects fixed en route](#defects-fixed-en-route);
    keep `main()` in place and the CLI byte-compatible.
-2. Thread the mandatory `Session` through `awsapi`, add the three error tiers, add
-   `RunConfig` and `runner.run()` with progress events; CLI switches to the runner and
-   gains explicit exit codes. Rewrite the four mock-heavy test files here.
+2. Thread the mandatory `Session` through `awsapi`, add the fatal/degraded error tiers
+   and the `Issue` record, add `RunConfig` and `runner.run()` with progress events, add
+   the `Run Issues` sheet and its history marker; CLI switches to the runner and gains
+   explicit exit codes (`0`/`2`/`1`). Rewrite the four mock-heavy test files here.
 3. Implement credential parsing and its test suite.
 4. Implement `gui/state.py`, tested headless.
 5. Build the Tk UI on top of the state model, including the stdout/stderr shim and
@@ -504,5 +545,6 @@ Each phase ends with a green test suite and is reviewable on its own.
 | Frozen macOS app launches to nothing because the build Python lacked Tk | `docs/RUNNERS.md` states the requirement; the build jobs run `--selftest` against the frozen binary |
 | A credential dialect the parser does not recognise | Fields stay editable and warnings are shown rather than swallowed; a missing required field blocks the run with a clear message instead of failing inside botocore |
 | Restructure silently changes report output | `naming.py` tests are written before the move; phase 1 is otherwise imports-only; CLI output lines and exit codes are pinned by tests |
-| Tightening fail-open handling turns previously "successful" runs into failures | Intended: those runs were producing wrong reports. Per-repo errors still degrade, but as visible warnings, and the environment status distinguishes `done` from `done with warnings` |
+| A partial report gets read as complete by whoever receives the file | The `Run Issues` sheet travels inside the workbook, and the CLI's new exit code 2 makes partial runs visible to schedulers |
+| A degraded `-latest.xlsx` poisons future history with stale dates | The `Trustworthy for history` marker; the reader skips marked reports and says so |
 | Windows SmartScreen blocks the unsigned exe for some users | Documented in the README, with signing available later purely as a CI change |
