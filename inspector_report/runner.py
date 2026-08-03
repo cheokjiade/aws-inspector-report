@@ -9,7 +9,7 @@ import os
 from dataclasses import dataclass, field
 
 from . import awsapi, excel, history as history_mod, processing
-from .awsapi import PartialFindingsError
+from .awsapi import PartialEcrImagesError, PartialFindingsError
 from .ignore import partition_by_ignore
 from .issues import Issue
 from .naming import default_basename, derive_output_paths, unique_main_path
@@ -56,6 +56,7 @@ def run(config, progress=None, cancel=None):
     """Execute one environment's reporting run. Never raises for AWS problems."""
     issues = []
     counts = {}
+    cancelled_mid_run = False
 
     def emit(message, level="info", phase="run"):
         if progress:
@@ -75,7 +76,12 @@ def run(config, progress=None, cancel=None):
     if cancelled():
         return RunResult([], counts, issues, error="Run cancelled before it started")
 
-    session = awsapi.make_session(config.credentials, config.region)
+    try:
+        session = awsapi.make_session(config.credentials, config.region)
+    except Exception as exc:
+        message = awsapi.describe_error(exc)
+        emit("Could not create AWS session: {}".format(message), level="error", phase="identity")
+        return RunResult([], counts, issues, error=message)
 
     # --- Identity: fatal, because nothing has been gathered yet and an unknown
     # account both disables history and risks overwriting another account's file.
@@ -124,6 +130,18 @@ def run(config, progress=None, cancel=None):
 
     emit("Retrieved {} findings.".format(len(raw_findings)), phase="findings")
 
+    # fetch_findings swallows a mid-pagination cancellation and returns normally
+    # (it just stops reading further pages), so the caller must ask explicitly to
+    # learn a page loop was cut short and mark the result untrustworthy.
+    if cancelled():
+        cancelled_mid_run = True
+        add_issue(Issue(
+            phase="findings", scope="inspector2:ListFindings", code="cancelled",
+            message="Run cancelled during findings retrieval.",
+            effect="Findings are incomplete; counts understate the true totals.",
+            history_safe=False,
+        ))
+
     ignore_map = config.ignore_map or {}
     if ignore_map:
         emit("Ignore list: {} CVE ID(s) will be moved to 'Ignored Findings' sheet.".format(len(ignore_map)))
@@ -133,10 +151,12 @@ def run(config, progress=None, cancel=None):
     counts["active"] = len(findings)
     counts["ignored"] = len(ignored)
 
-    # --- ECR: degrading from here on; whatever is missing is recorded.
+    # --- ECR: degrading from here on; whatever is missing is recorded. Skipped
+    # entirely once cancellation was already observed after the findings fetch -
+    # a cancelled run should not start a fresh round of AWS calls.
     ecr_images = {}
     ecr_latest = {}
-    if not config.skip_latest or not config.skip_cleanup:
+    if (not config.skip_latest or not config.skip_cleanup) and not cancelled_mid_run:
         repos_in_findings = {
             processing.get_image_details(f).get("repositoryName")
             for f in raw_findings
@@ -153,7 +173,12 @@ def run(config, progress=None, cancel=None):
                     phase="ecr", scope="ecr:DescribeRepositories", code="repos-undiscoverable",
                     message=awsapi.describe_error(exc),
                     effect="Repositories with no findings are missing from the summary.",
-                    history_safe=False,
+                    # A DescribeRepositories failure only drops repos with zero
+                    # findings: repo_set still includes every repo in raw_findings via
+                    # repos_in_findings, so no finding reaching -latest.xlsx is
+                    # affected, and a zero-row repo has no per-repo sheet for history
+                    # to read. Do not flip this back to False.
+                    history_safe=True,
                 ))
         emit("Querying ECR for image details across {} repos...".format(len(repo_set)), phase="ecr")
         try:
@@ -166,6 +191,15 @@ def run(config, progress=None, cancel=None):
                     history_safe=False,
                 )),
             )
+        except PartialEcrImagesError as partial:  # imported directly: same reason as
+                                                  # PartialFindingsError above
+            ecr_images = partial.images
+            add_issue(Issue(
+                phase="ecr", scope="ecr:DescribeImages", code="ecr-sweep-aborted",
+                message=awsapi.describe_error(partial.cause),
+                effect="Latest-image filtering is unverified and the cleanup report is incomplete.",
+                history_safe=False,
+            ))
         except Exception as exc:
             add_issue(Issue(
                 phase="ecr", scope="ecr:DescribeImages", code="ecr-sweep-aborted",
@@ -175,7 +209,31 @@ def run(config, progress=None, cancel=None):
             ))
         ecr_latest = processing.latest_digests_from_images(ecr_images)
 
+        if cancelled():
+            cancelled_mid_run = True
+            add_issue(Issue(
+                phase="ecr", scope="ecr:DescribeImages", code="cancelled",
+                message="Run cancelled during ECR image retrieval.",
+                effect="ECR data is incomplete; latest-image filtering is unverified.",
+                history_safe=False,
+            ))
+
     written = []
+
+    def _write(path, write_callable, description):
+        """Write one workbook; a failure here must not abort the other two."""
+        try:
+            write_callable()
+            written.append(path)
+            return True
+        except Exception as exc:
+            add_issue(Issue(
+                phase="write", scope=path, code="write-failed",
+                message=str(exc),
+                effect="{} was not written.".format(description),
+                history_safe=True,
+            ))
+            return False
 
     severity_summary = processing.build_severity_summary(findings)
     repo_summary = processing.build_repo_summary(findings)
@@ -189,9 +247,18 @@ def run(config, progress=None, cancel=None):
 
         if config.history_days > 0 and account_id != "unknown":
             history_dir = os.path.dirname(os.path.abspath(paths.main)) or "."
-            past = history_mod.load_history(
-                history_dir, account_id, config.history_days, on_issue=add_issue
-            )
+            try:
+                past = history_mod.load_history(
+                    history_dir, account_id, config.history_days, on_issue=add_issue
+                )
+            except Exception as exc:
+                past = {}
+                add_issue(Issue(
+                    phase="history", scope=history_dir, code="history-unavailable",
+                    message=awsapi.describe_error(exc),
+                    effect="First-discovered dates were not preserved for this run.",
+                    history_safe=True,
+                ))
             if past:
                 matched = history_mod.apply_history(latest_findings, past)
                 emit("Applied {} first-discovered dates from {} historical entries.".format(matched, len(past)), phase="history")
@@ -206,17 +273,23 @@ def run(config, progress=None, cancel=None):
             latest_ignored,
         )
 
-    excel.write_report(paths.main, severity_summary, repo_summary, repo_findings,
-                       ignored_findings=ignored, issues=issues)
-    written.append(paths.main)
-    emit("Report written to: {} ({} active, {} ignored)".format(paths.main, len(findings), len(ignored)), phase="write")
+    if _write(
+        paths.main,
+        lambda: excel.write_report(paths.main, severity_summary, repo_summary, repo_findings,
+                                    ignored_findings=ignored, issues=issues),
+        "Main report",
+    ):
+        emit("Report written to: {} ({} active, {} ignored)".format(paths.main, len(findings), len(ignored)), phase="write")
 
     if latest_payload is not None:
-        excel.write_report(paths.latest, latest_payload[0], latest_payload[1],
-                           latest_payload[2], ignored_findings=latest_payload[3], issues=issues)
-        written.append(paths.latest)
-        emit("Latest-image report written to: {} ({} active, {} ignored)".format(
-            paths.latest, counts["latest_active"], counts["latest_ignored"]), phase="write")
+        if _write(
+            paths.latest,
+            lambda: excel.write_report(paths.latest, latest_payload[0], latest_payload[1],
+                                        latest_payload[2], ignored_findings=latest_payload[3], issues=issues),
+            "Latest-image report",
+        ):
+            emit("Latest-image report written to: {} ({} active, {} ignored)".format(
+                paths.latest, counts["latest_active"], counts["latest_ignored"]), phase="write")
 
     if not config.skip_cleanup:
         in_use_digests = set()
@@ -224,19 +297,25 @@ def run(config, progress=None, cancel=None):
             details = processing.get_image_details(finding)
             if details.get("inUseCount", 0) > 0 and details.get("imageHash"):
                 in_use_digests.add(details["imageHash"])
-        excel.write_ecr_cleanup_report(paths.cleanup, ecr_images, ecr_latest,
-                                       in_use_digests, config.region, issues=issues)
-        written.append(paths.cleanup)
-        old_images = sum(
-            sum(1 for img in imgs
-                if img["digest"] != ecr_latest.get(repo) and img["digest"] not in in_use_digests)
-            for repo, imgs in ecr_images.items()
-        )
-        counts["old_images"] = old_images
-        emit("ECR cleanup report written to: {} ({} old/idle images across {} repos)".format(
-            paths.cleanup, old_images, len(ecr_images)), phase="write")
+        if _write(
+            paths.cleanup,
+            lambda: excel.write_ecr_cleanup_report(paths.cleanup, ecr_images, ecr_latest,
+                                                    in_use_digests, config.region, issues=issues),
+            "ECR cleanup report",
+        ):
+            old_images = sum(
+                sum(1 for img in imgs
+                    if img["digest"] != ecr_latest.get(repo) and img["digest"] not in in_use_digests)
+                for repo, imgs in ecr_images.items()
+            )
+            counts["old_images"] = old_images
+            emit("ECR cleanup report written to: {} ({} old/idle images across {} repos)".format(
+                paths.cleanup, old_images, len(ecr_images)), phase="write")
 
     if issues:
         emit("Completed with {} issue(s).".format(len(issues)), level="warning", phase="run")
+
+    if cancelled_mid_run:
+        return RunResult(written, counts, issues, error="Run cancelled")
 
     return RunResult(written, counts, issues)

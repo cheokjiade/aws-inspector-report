@@ -45,6 +45,18 @@ class PartialFindingsError(Exception):
         self.cause = cause
 
 
+class PartialEcrImagesError(Exception):
+    """Raised when the ECR sweep aborts after at least one repository succeeded.
+
+    Carries what was gathered so a partial cleanup report can still be written.
+    """
+
+    def __init__(self, images, cause):
+        super().__init__(str(cause))
+        self.images = images
+        self.cause = cause
+
+
 def error_code(exc):
     """Return the AWS error code for a botocore ClientError, else ''."""
     response = getattr(exc, "response", None) or {}
@@ -186,6 +198,8 @@ def fetch_ecr_images(session, repo_names, cancel=None, on_error=None):
             all_images[repo] = images
         except Exception as exc:
             if is_credential_error(exc):
+                if all_images:
+                    raise PartialEcrImagesError(all_images, exc)
                 raise
             if on_error:
                 on_error(repo, exc)

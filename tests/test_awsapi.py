@@ -268,6 +268,24 @@ def test_fetch_ecr_images_stops_on_credential_error():
         awsapi.fetch_ecr_images(session, ["a", "b", "c"])
 
 
+def test_fetch_ecr_images_raises_partial_on_credential_error_mid_sweep():
+    """A credential error after at least one repository succeeded must carry what
+    was already gathered, so the caller can still write a partial cleanup report."""
+    session = MagicMock()
+    client = MagicMock()
+    paginator = MagicMock()
+    session.client.return_value = client
+    client.get_paginator.return_value = paginator
+    paginator.paginate.side_effect = [
+        [{"imageDetails": [{"imageDigest": "sha256:a", "imagePushedAt": "PUSHED"}]}],
+        _client_error("ExpiredTokenException"),
+    ]
+
+    with pytest.raises(awsapi.PartialEcrImagesError) as excinfo:
+        awsapi.fetch_ecr_images(session, ["first", "second"])
+    assert excinfo.value.images["first"][0]["digest"] == "sha256:a"
+
+
 # --- error helpers ---
 
 @pytest.mark.parametrize("code", ["ExpiredTokenException", "ExpiredToken", "UnrecognizedClientException", "InvalidClientTokenId"])
