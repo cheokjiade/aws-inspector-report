@@ -32,8 +32,11 @@ binaries, and repository-level guidance so agents can work on this codebase effe
   [Failure semantics](#failure-semantics)): the reports are still written from whatever
   data was gathered, but every gap is recorded in the log, in the environment status, in
   a `Run Issues` sheet inside the affected workbook, and in the CLI exit code.
-- A `.gitlab-ci.yml` that tests on Linux and builds unsigned Windows `.exe` and macOS
-  `.app` artifacts on self-managed runners.
+- A `.gitlab-ci.yml` that tests on Linux and builds an unsigned Windows `.exe` on
+  self-managed runners, with the macOS job written but commented out until a Mac runner
+  exists.
+- Scripts to build the unsigned macOS `.app` on a developer's Mac and attach it to the
+  GitLab release the pipeline created.
 - `AGENTS.md`, a rewritten `CLAUDE.md`, `docs/ARCHITECTURE.md`, and one release skill.
 
 **Out of scope**
@@ -412,10 +415,12 @@ PyInstaller is pinned to an exact version in `requirements-build.txt`.
 | both | `SHA256SUMS.txt` |
 
 - `<arch>` comes from the build Python's `platform.machine()`, not `uname -m`, so an
-  x86_64 Python running under Rosetta on an Apple Silicon runner is labelled correctly.
-  Only the runner's architecture is built; the README states which Macs that binary
+  x86_64 Python running under Rosetta on Apple Silicon is labelled correctly. Only the
+  build machine's architecture is produced; the README states which Macs that binary
   supports and that an x86_64 build runs on Apple Silicon via Rosetta while the reverse
-  is not true.
+  is not true. Whoever runs `scripts/build-macos.sh` therefore decides the audience: if
+  any Intel Macs need to run this, build on Intel (or with an x86_64 Python under
+  Rosetta) and the artifact covers everyone.
 - The `.app` is zipped with `ditto -c -k --keepParent`, which preserves the symlinks
   inside a bundle that `zip` and PowerShell's `Compress-Archive` corrupt.
 - Artifacts are unsigned. The README documents the current macOS bypass — System
@@ -433,31 +438,89 @@ PyInstaller is pinned to an exact version in `requirements-build.txt`.
 | test | `test:linux` | `docker` (`python:3.11`) | every push and MR | pytest + JUnit report |
 | test | `check:version` | `docker` | tags only | fails if the tag ≠ `inspector_report.__version__` |
 | build | `build:windows` | `windows` | default branch, tags | Windows `.exe` |
-| build | `build:macos` | `macos` | default branch, tags | macOS `.app` zip |
-| package | `checksums` | `docker` | default branch, tags | `SHA256SUMS.txt` |
-| release | `release` | `docker` | tags only | GitLab Release linking artifacts |
+| build | ~~`build:macos`~~ | `macos` | **commented out — no macOS runner** | — |
+| package | `checksums` | `docker` | default branch, tags | `SHA256SUMS.txt` for the artifacts that exist |
+| release | `release` | `docker` | tags only | GitLab Release linking the Windows artifact |
 
+- There is no macOS runner on this GitLab instance, so `build:macos` ships **commented
+  out** in `.gitlab-ci.yml`, kept complete and adjacent to `build:windows` with a comment
+  stating exactly what to do to enable it (register a runner with the `macos` tag, then
+  uncomment). Mac binaries are built locally instead — see
+  [macOS builds without a runner](#macos-builds-without-a-runner).
+- `checksums` and `release` must not assume a Mac artifact exists. `SHA256SUMS.txt`
+  covers whatever the pipeline actually produced, and the release is created with the
+  Windows asset alone; the Mac asset is appended afterwards.
 - The version check runs in the **test** stage so a mistagged release fails before the
-  binaries are built and attached, not after.
-- Both build jobs run the same three steps in their native shell: create a **fresh** venv
-  in the build directory (shell executors keep state between jobs, so a reused venv
-  silently carries yesterday's dependencies), `pip install -r requirements.txt
-  -r requirements-build.txt`, run the spec. Pip cache keyed on the requirements files.
-- The macOS job asserts `python -c "import tkinter"` before building, and both build jobs
-  execute the frozen binary with `--selftest` (a hidden flag that constructs and destroys
-  the Tk root, then exits 0) so a bundle that cannot start is caught in CI rather than by
-  a user.
+  binary is built and attached, not after.
+- The build job creates a **fresh** venv in the build directory (shell executors keep
+  state between jobs, so a reused venv silently carries yesterday's dependencies),
+  installs `requirements.txt` plus the pinned `requirements-build.txt`, then runs the
+  spec. Pip cache keyed on the requirements files.
+- The frozen binary is executed with `--selftest` (a hidden flag that constructs and
+  destroys the Tk root, then exits 0) so a bundle that cannot start is caught in CI
+  rather than by a user.
 - Artifacts expire after 30 days, except on tags.
-- No CI/CD variables and no secrets are required.
+- The pipeline itself needs no CI/CD variables and no secrets.
 
 **`docs/RUNNERS.md`** documents the runner prerequisites:
 
 - Windows runner: `shell` executor (PowerShell), python.org Python 3.11+ (Tk included), git.
-- macOS runner: `shell` executor, python.org Python 3.11+ **or** Homebrew Python plus
-  `python-tk`, Xcode command-line tools, git.
 - A `docker`-tagged runner for the test, checksum and release jobs. Without one those
   jobs stay pending forever and every merge request blocks, so the migration checklist
   verifies it exists **before** the pipeline is enabled.
+- macOS runner requirements are documented too, unused for now, so enabling the
+  commented-out job later is a five-minute change: `shell` executor, python.org
+  Python 3.11+ **or** Homebrew Python plus `python-tk`, Xcode command-line tools, git.
+
+## macOS builds without a runner
+
+The Mac build runs on a developer's Mac and its output is attached to the GitLab release
+that the tag pipeline already created. Two scripts, both living in `scripts/`:
+
+**`scripts/build-macos.sh`** — build only, no network credentials needed:
+
+1. Verify it is running on macOS, and that `python3 -c "import tkinter"` succeeds
+   (Homebrew Python without `python-tk` is the usual failure).
+2. Create a fresh venv, install `requirements.txt` and the pinned
+   `requirements-build.txt`.
+3. Run the shared PyInstaller spec, producing `dist/InspectorReport.app`.
+4. Run `dist/InspectorReport.app/Contents/MacOS/InspectorReport --selftest` — the same
+   gate CI applies to the Windows binary.
+5. Zip with `ditto -c -k --keepParent` (preserves the symlinks inside the bundle that
+   `zip` corrupts) to
+   `dist/InspectorReport-<version>-macos-<arch>.zip`, where `<version>` comes from
+   `inspector_report.__version__` and `<arch>` from the build Python's
+   `platform.machine()`.
+6. Write `dist/InspectorReport-<version>-macos-<arch>.zip.sha256`.
+
+**`scripts/publish-macos.sh <tag>`** — upload and attach:
+
+1. Refuse to continue unless `<tag>` matches `inspector_report.__version__` and the built
+   zip for that version exists. This is the same guard the pipeline's `check:version`
+   job applies, because a locally-built artifact bypasses CI entirely.
+2. Upload the zip and its `.sha256` to the project's **Generic Package Registry**:
+   `PUT /api/v4/projects/:id/packages/generic/inspector-report/<version>/<file>`.
+3. Attach them to the release for `<tag>` as asset links
+   (`POST /api/v4/projects/:id/releases/<tag>/assets/links`, `link_type: package`),
+   **creating the release if it does not exist yet** so the script works whether the Mac
+   build happens before or after the Windows pipeline.
+4. Re-running is safe: an existing link with the same name is deleted and re-created,
+   so a rebuild of the same tag replaces rather than duplicates.
+
+Authentication is a personal access token with `api` scope, read from
+`$GITLAB_TOKEN` — never a committed file, never a script argument (arguments land in
+shell history). If the instance has the Package Registry disabled, the documented
+fallback is `POST /api/v4/projects/:id/uploads` followed by the same asset-link call;
+the script detects a 404 on the package endpoint and says so rather than failing opaquely.
+
+`glab release upload <tag> <file>` does all of step 2–3 in one command where `glab` is
+installed and authenticated; the script uses it when present and falls back to `curl`
+otherwise, so a Mac without `glab` still works.
+
+The README gains a short "Releasing" section: tag → pipeline builds Windows and creates
+the release → on a Mac, `./scripts/build-macos.sh && ./scripts/publish-macos.sh v1.2.0`.
+Because the Mac step is manual, the release description is templated to state which
+platforms are attached, so a release missing its Mac asset is obvious.
 
 ## Repository migration
 
@@ -532,17 +595,22 @@ Each phase ends with a green test suite and is reviewable on its own.
 4. Implement `gui/state.py`, tested headless.
 5. Build the Tk UI on top of the state model, including the stdout/stderr shim and
    `--selftest`.
-6. PyInstaller spec, `.gitlab-ci.yml`, `docs/RUNNERS.md`, `.gitattributes` plus the
-   renormalise commit, README updates. This phase's green criterion is a valid pipeline
-   config and a passing **local** PyInstaller build; the CI build jobs can only be
-   verified once the runners are registered.
+6. PyInstaller spec, `.gitlab-ci.yml` (with `build:macos` commented out),
+   `scripts/build-macos.sh`, `scripts/publish-macos.sh`, `docs/RUNNERS.md`,
+   `.gitattributes` plus the renormalise commit, README updates including the Releasing
+   section. Green criterion is a valid pipeline config plus a passing **local**
+   PyInstaller build on Windows; the CI job and the Mac scripts can only be verified on
+   their respective machines, so the plan calls that out as a hand-off step rather than
+   pretending it is covered.
 7. `AGENTS.md`, `CLAUDE.md` rewrite, `docs/ARCHITECTURE.md`, release skill.
 
 ## Risks
 
 | Risk | Mitigation |
 |---|---|
-| Frozen macOS app launches to nothing because the build Python lacked Tk | `docs/RUNNERS.md` states the requirement; the build jobs run `--selftest` against the frozen binary |
+| Frozen macOS app launches to nothing because the build Python lacked Tk | `scripts/build-macos.sh` checks `import tkinter` before building and runs `--selftest` against the frozen bundle, the same gate CI applies to Windows |
+| The manual Mac step is forgotten, so a release ships Windows-only | The release description states which platforms are attached, making a missing Mac asset visible on the release page |
+| A locally-built Mac binary bypasses CI's version check | `scripts/publish-macos.sh` refuses to upload unless the tag matches `inspector_report.__version__` |
 | A credential dialect the parser does not recognise | Fields stay editable and warnings are shown rather than swallowed; a missing required field blocks the run with a clear message instead of failing inside botocore |
 | Restructure silently changes report output | `naming.py` tests are written before the move; phase 1 is otherwise imports-only; CLI output lines and exit codes are pinned by tests |
 | A partial report gets read as complete by whoever receives the file | The `Run Issues` sheet travels inside the workbook, and the CLI's new exit code 2 makes partial runs visible to schedulers |
