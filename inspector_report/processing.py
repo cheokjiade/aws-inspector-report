@@ -72,6 +72,16 @@ def filter_latest_image_findings(raw_findings, ecr_latest=None):
     return result
 
 
+def is_deletable_image(digest, latest_digest, in_use_digests):
+    """True when an ECR image is neither the latest push nor currently in use.
+
+    Shared by the cleanup report writer (which lists these images on "Images to
+    Delete") and the runner (which counts them for its summary line), so the logged
+    count can never disagree with the sheet it describes.
+    """
+    return digest != latest_digest and digest not in in_use_digests
+
+
 def filter_findings_by_repo(raw_findings, repos):
     """Keep only findings whose ECR repository is in repos.
 

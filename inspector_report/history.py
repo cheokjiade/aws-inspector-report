@@ -10,7 +10,15 @@ from datetime import datetime, timedelta, timezone
 
 import openpyxl
 
-from .issues import Issue, RUN_ISSUES_SHEET, HISTORY_MARKER_PREFIX
+from .issues import (
+    Issue,
+    RUN_ISSUES_SHEET,
+    HISTORY_MARKER_PREFIX,
+    REPOSITORY_SUMMARY_SHEET,
+    IGNORED_FINDINGS_SHEET,
+    TITLE_HEADER,
+    FIRST_DISCOVERED_HEADER,
+)
 from .naming import derive_sheet_name, parse_report_filename
 from .processing import age_bucket
 
@@ -44,9 +52,9 @@ def _repos_in_order_from_summary(workbook):
     must be skipped here too: allocating a sheet name for them would shift every
     subsequent collision suffix and silently pair repos with the wrong sheet.
     """
-    if "Repository Summary" not in workbook.sheetnames:
+    if REPOSITORY_SUMMARY_SHEET not in workbook.sheetnames:
         return []
-    ws = workbook["Repository Summary"]
+    ws = workbook[REPOSITORY_SUMMARY_SHEET]
     headers = {ws.cell(1, c).value: c for c in range(1, ws.max_column + 1)}
     total_col = headers.get("Total")
     repos = []
@@ -121,8 +129,8 @@ def read_history_from_report(path):
                 continue
             ws = wb[sheet_name]
             headers = {ws.cell(1, c).value: c for c in range(1, ws.max_column + 1)}
-            title_col = headers.get("Title")
-            date_col = headers.get("First Discovered")
+            title_col = headers.get(TITLE_HEADER)
+            date_col = headers.get(FIRST_DISCOVERED_HEADER)
             if not title_col or not date_col:
                 continue
             for row in range(2, ws.max_row + 1):
@@ -137,12 +145,12 @@ def read_history_from_report(path):
                 if key not in result or parsed_date < result[key]:
                     result[key] = parsed_date
 
-        if "Ignored Findings" in wb.sheetnames:
-            ws = wb["Ignored Findings"]
+        if IGNORED_FINDINGS_SHEET in wb.sheetnames:
+            ws = wb[IGNORED_FINDINGS_SHEET]
             ig_headers = {ws.cell(1, c).value: c for c in range(1, ws.max_column + 1)}
             repo_col = ig_headers.get("Repository")
-            title_col = ig_headers.get("Title")
-            date_col = ig_headers.get("First Discovered")
+            title_col = ig_headers.get(TITLE_HEADER)
+            date_col = ig_headers.get(FIRST_DISCOVERED_HEADER)
             if repo_col and title_col and date_col:
                 for row in range(2, ws.max_row + 1):
                     repo = ws.cell(row, repo_col).value

@@ -4,7 +4,7 @@ from unittest.mock import MagicMock, patch
 
 import openpyxl
 
-from inspector_report import cli, runner
+from inspector_report import cli
 
 SAMPLE_FINDING = {
     "findingArn": "arn:aws:inspector2:us-east-1:123:finding/app-a-CRITICAL",

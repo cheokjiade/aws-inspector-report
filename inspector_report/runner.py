@@ -313,7 +313,7 @@ def run(config, progress=None, cancel=None):
         ):
             old_images = sum(
                 sum(1 for img in imgs
-                    if img["digest"] != ecr_latest.get(repo) and img["digest"] not in in_use_digests)
+                    if processing.is_deletable_image(img["digest"], ecr_latest.get(repo), in_use_digests))
                 for repo, imgs in ecr_images.items()
             )
             counts["old_images"] = old_images

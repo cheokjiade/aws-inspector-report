@@ -6,8 +6,15 @@ import openpyxl
 from openpyxl.styles import Font
 
 from .naming import derive_sheet_name
-from .issues import Issue, RUN_ISSUES_SHEET, HISTORY_MARKER_PREFIX
-from .processing import AGE_BUCKETS, SEVERITY_ORDER
+from .issues import (
+    RUN_ISSUES_SHEET,
+    HISTORY_MARKER_PREFIX,
+    REPOSITORY_SUMMARY_SHEET,
+    IGNORED_FINDINGS_SHEET,
+    TITLE_HEADER,
+    FIRST_DISCOVERED_HEADER,
+)
+from .processing import AGE_BUCKETS, SEVERITY_ORDER, is_deletable_image
 
 
 def _bold(ws, row, col):
@@ -54,7 +61,7 @@ def write_report(
     ws1.freeze_panes = "A2"
 
     # --- Sheet 2: Repository Summary ---
-    ws2 = wb.create_sheet("Repository Summary")
+    ws2 = wb.create_sheet(REPOSITORY_SUMMARY_SHEET)
     sev_labels = ["Critical", "High", "Medium", "Low", "Untriaged"]
     sev_keys = SEVERITY_ORDER
     headers2 = ["Amazon ECR Container"] + sev_labels + ["Total"]
@@ -84,7 +91,7 @@ def write_report(
         sheet_name = derive_sheet_name(repo, used_sheet_names)
         used_sheet_names.add(sheet_name)
         ws = wb.create_sheet(sheet_name)
-        repo_headers = ["S/N", "Title", "Remediation", "Severity", "First Discovered", "Vulnerability ID", "Tags", "In Use"]
+        repo_headers = ["S/N", TITLE_HEADER, "Remediation", "Severity", FIRST_DISCOVERED_HEADER, "Vulnerability ID", "Tags", "In Use"]
         ws.append(repo_headers)
         for col in range(1, len(repo_headers) + 1):
             _bold(ws, 1, col)
@@ -102,9 +109,9 @@ def write_report(
         ws.freeze_panes = "A2"
 
     if ignored_findings:
-        ws = wb.create_sheet("Ignored Findings")
-        ig_headers = ["S/N", "Repository", "Title", "Severity",
-                      "First Discovered", "Vulnerability ID", "Ignore Reason"]
+        ws = wb.create_sheet(IGNORED_FINDINGS_SHEET)
+        ig_headers = ["S/N", "Repository", TITLE_HEADER, "Severity",
+                      FIRST_DISCOVERED_HEADER, "Vulnerability ID", "Ignore Reason"]
         ws.append(ig_headers)
         for col in range(1, len(ig_headers) + 1):
             _bold(ws, 1, col)
@@ -146,7 +153,7 @@ def write_ecr_cleanup_report(output_path, all_images, latest_digests, in_use_dig
         latest_digest = latest_digests.get(repo)
         old_images = [
             img for img in all_images[repo]
-            if img["digest"] != latest_digest and img["digest"] not in in_use_digests
+            if is_deletable_image(img["digest"], latest_digest, in_use_digests)
         ]
         old_images.sort(key=lambda img: img["pushed_at"], reverse=True)
         for img in old_images:

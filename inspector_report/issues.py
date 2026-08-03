@@ -9,6 +9,14 @@ from dataclasses import dataclass
 RUN_ISSUES_SHEET = "Run Issues"
 HISTORY_MARKER_PREFIX = "Trustworthy for history:"
 
+# Sheet names and header text shared between the writer (excel.py) and the history
+# reader (history.py). Both must agree exactly, so this is their one shared home rather
+# than two modules independently spelling the same literal string.
+REPOSITORY_SUMMARY_SHEET = "Repository Summary"
+IGNORED_FINDINGS_SHEET = "Ignored Findings"
+TITLE_HEADER = "Title"
+FIRST_DISCOVERED_HEADER = "First Discovered"
+
 
 @dataclass(frozen=True)
 class Issue:

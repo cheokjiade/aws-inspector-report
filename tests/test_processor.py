@@ -1,6 +1,11 @@
 from datetime import datetime, timezone, timedelta
 import pytest
-from inspector_report.processing import normalize_findings, age_bucket, filter_findings_by_repo
+from inspector_report.processing import (
+    normalize_findings,
+    age_bucket,
+    filter_findings_by_repo,
+    is_deletable_image,
+)
 
 
 def make_finding(severity="HIGH", repo="my-app", days_ago=10, remediation_text=None):
@@ -220,3 +225,24 @@ def test_filter_findings_by_repo_excludes_non_matching():
         "resources": [{"details": {"awsEcrContainerImage": {"repositoryName": "other"}}}],
     }
     assert filter_findings_by_repo([finding], ["app-a"]) == []
+
+
+# --- is_deletable_image ---
+# Shared by excel.write_ecr_cleanup_report (the "Images to Delete" sheet) and
+# runner.run (the "N old/idle images" summary count) - a single source of truth so
+# the logged count can never disagree with the sheet describing it.
+
+def test_is_deletable_image_true_when_neither_latest_nor_in_use():
+    assert is_deletable_image("sha256:old", "sha256:new", {"sha256:running"}) is True
+
+
+def test_is_deletable_image_false_when_latest():
+    assert is_deletable_image("sha256:new", "sha256:new", set()) is False
+
+
+def test_is_deletable_image_false_when_in_use():
+    assert is_deletable_image("sha256:old", "sha256:new", {"sha256:old"}) is False
+
+
+def test_is_deletable_image_true_when_no_latest_known():
+    assert is_deletable_image("sha256:old", None, set()) is True
