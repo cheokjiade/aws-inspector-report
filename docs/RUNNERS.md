@@ -6,7 +6,8 @@ is enabled; the third does not exist yet and is documented for when it does.
 ## `docker`
 
 - **Executor:** docker.
-- **Used by:** `test:linux`, `check:version`, `checksums`, `release`.
+- **Used by:** `test:linux`, `check:version`, `checksums`, `publish:windows`,
+  `release`.
 - **What must be installed:** nothing beyond the executor itself — every job
   that uses this tag pins its own `image:` (`python:3.11` or
   `registry.gitlab.com/gitlab-org/release-cli:latest`), so the runner just
@@ -16,8 +17,29 @@ is enabled; the third does not exist yet and is documented for when it does.
   the runner host).
 
 **Verify this runner exists before enabling the pipeline.** Without it,
-`test:linux`, `check:version`, `checksums`, and `release` all sit pending
-forever, and every merge request blocks on a job that never starts.
+`test:linux`, `check:version`, `checksums`, `publish:windows`, and `release`
+all sit pending forever, and every merge request blocks on a job that never
+starts.
+
+### Generic Package Registry must be enabled
+
+`publish:windows` uploads the Windows `.exe` and `SHA256SUMS.txt` to the
+project's Generic Package Registry using `CI_JOB_TOKEN` (Settings > General >
+Visibility, project features, permissions > Packages). The `release` job then
+links to those uploaded files rather than to the job's own (expiring) CI
+artifacts, because `expire_in: 30 days` on job artifacts would otherwise make
+even a freshly-created release's assets disappear within a month.
+
+If the Generic Package Registry is disabled on this instance, `publish:windows`
+fails with an HTTP 404 on the first upload, and `release` never runs (it
+`needs: [publish:windows]`) — so a tag pipeline goes red at the package stage
+instead of silently shipping a release with no attached binary. Enable the
+package registry before pushing the first release tag.
+
+`scripts/publish-macos.sh` has the same Generic Package Registry dependency
+for the macOS asset, and already has its own documented fallback for a 404:
+it prints the alternative upload path (`POST /uploads`, then attach the
+returned URL as an asset link) instead of failing silently.
 
 ## `windows`
 
@@ -71,6 +93,13 @@ the GitLab release with `scripts/publish-macos.sh`.
 1. Register a shell-executor runner tagged `macos` meeting the requirements
    above, and confirm `python3 -c "import tkinter"` succeeds on it.
 2. Uncomment the `build:macos` job in `.gitlab-ci.yml`.
-3. Remove the manual macOS step from the release process documented in
+3. Update the `release` job's `--description` text in `.gitlab-ci.yml` — it
+   currently says "macOS is built locally and attached with
+   scripts/publish-macos.sh," which becomes wrong once CI builds it too.
+   Either point at a new `publish:macos` job that mirrors `publish:windows`
+   (upload to the Generic Package Registry, then add its `--assets-link`
+   here), or otherwise adjust the wording so releases stop telling users a
+   manual step is still required.
+4. Remove the manual macOS step from the release process documented in
    `README.md`'s "Releasing" section, since CI now produces that artifact
    too.

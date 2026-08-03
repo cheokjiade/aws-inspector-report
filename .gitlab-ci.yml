@@ -18,6 +18,15 @@ stages:
 variables:
   PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
 
+# Without this, a branch with an open merge request runs two concurrent
+# pipelines (one for the branch push, one for the MR) for every commit.
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS == null
+
 cache:
   key:
     files:
@@ -118,18 +127,45 @@ checksums:
       - artifacts/
     expire_in: 30 days
 
+publish:windows:
+  stage: package
+  tags: [docker]
+  image: python:3.11
+  needs: [checksums]
+  rules:
+    - if: $CI_COMMIT_TAG
+  script:
+    # CI artifacts expire; the package registry does not. The release links
+    # point here, so a release stays downloadable after 30 days.
+    - VERSION=${CI_COMMIT_TAG#v}
+    - BASE="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/inspector-report/${VERSION}"
+    - |
+      for file in artifacts/*; do
+        name=$(basename "$file")
+        echo "uploading $name"
+        curl --fail --silent --show-error \
+          --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
+          --upload-file "$file" "${BASE}/${name}"
+      done
+
 release:
   stage: release
   tags: [docker]
   image: registry.gitlab.com/gitlab-org/release-cli:latest
+  needs: [publish:windows]
   rules:
     - if: $CI_COMMIT_TAG
   script:
-    - echo "Releasing $CI_COMMIT_TAG"
-  release:
-    tag_name: $CI_COMMIT_TAG
-    name: "Inspector Report $CI_COMMIT_TAG"
-    description: |
-      Attached platforms: Windows (built by CI).
-      macOS is built locally and attached with scripts/publish-macos.sh -
-      if no macOS asset is listed below, it has not been published yet.
+    - VERSION=${CI_COMMIT_TAG#v}
+    - BASE="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/inspector-report/${VERSION}"
+    # The exe name below must match what build:windows produces
+    # (InspectorReport-$version-windows-x64.exe). That's safe to assume
+    # because check:version already failed the pipeline earlier if
+    # $CI_COMMIT_TAG and inspector_report.__version__ disagree.
+    - |
+      release-cli create \
+        --tag-name "$CI_COMMIT_TAG" \
+        --name "Inspector Report $CI_COMMIT_TAG" \
+        --description "Windows build attached below. macOS is built locally and attached with scripts/publish-macos.sh; if no macOS asset is listed, it has not been published yet." \
+        --assets-link "{\"name\":\"InspectorReport-${VERSION}-windows-x64.exe\",\"url\":\"${BASE}/InspectorReport-${VERSION}-windows-x64.exe\",\"link_type\":\"package\"}" \
+        --assets-link "{\"name\":\"SHA256SUMS.txt\",\"url\":\"${BASE}/SHA256SUMS.txt\",\"link_type\":\"other\"}"
