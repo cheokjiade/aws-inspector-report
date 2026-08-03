@@ -32,9 +32,17 @@ class RunWorker:
     # --- control ---
 
     def start(self, environments):
-        """Begin a run. Returns False if one is already in flight."""
+        """Begin a run. Returns False if one is already in flight.
+
+        The check-then-launch here is safe because Thread.start() blocks until
+        the new thread is alive, and the only caller is the Tk main thread, so
+        there is no window for a second start() to race this one.
+        """
         if self.is_running():
             return False
+        # A Cancel click landing after the previous run already ended would
+        # otherwise still be set here and silently skip every environment.
+        self._cancel.clear()
         targets = list(environments)
         self._thread = threading.Thread(
             target=self._run_all, args=(targets,), name="inspector-report-run", daemon=True
@@ -90,9 +98,11 @@ class RunWorker:
                         cancel=self._cancel.is_set,
                     )
                 except Exception as exc:                      # unexpected: never leave RUNNING
+                    # Data fields first, status flag last - state.mark_finished follows
+                    # the same order, and the UI reads these attributes directly.
+                    env.result_paths = []
                     env.status_detail = self._redactor.scrub(str(exc))
                     env.status = _FAILED
-                    env.result_paths = []
                     failed += 1
                     self._post(EVENT_PROGRESS, {
                         "env": env.name, "level": "error",
@@ -100,6 +110,12 @@ class RunWorker:
                     })
                 else:
                     env.mark_finished(result)
+                    # RunResult.error is built from str(exc) and may quote request
+                    # parameters (e.g. a signed URL, a bad secret), so it must be
+                    # scrubbed before it is stored on the environment or shown -
+                    # this is the failure path that actually fires, unlike the
+                    # except above.
+                    env.status_detail = self._redactor.scrub(env.status_detail)
                     if not result.ok:
                         failed += 1
                     elif result.issues:
@@ -108,7 +124,8 @@ class RunWorker:
                         succeeded += 1
 
                 self._post(EVENT_ENV_FINISHED, {
-                    "env": env.name, "status": env.status, "detail": env.status_detail,
+                    "env": env.name, "status": env.status,
+                    "detail": self._redactor.scrub(env.status_detail),
                     "paths": list(env.result_paths), "issues": env.issue_count,
                 })
         finally:

@@ -124,20 +124,49 @@ def test_unexpected_exception_marks_the_environment_failed():
     assert "boom" in session.environments[0].status_detail
 
 
-def test_cancel_stops_before_the_next_environment():
-    session = _session(("a", "b", "c"))
+def test_cancel_while_idle_does_not_poison_the_next_run():
+    session = _session()
+    q = queue.Queue()
+    calls = []
+
+    def fake_run(config, progress=None, cancel=None):
+        calls.append(config.name)
+        return _Result()
+
+    w = worker.RunWorker(session, q, run_callable=fake_run)
+    w.start(session.environments)
+    w.join(timeout=5)
+    w.cancel()                      # stray click, nothing running
+    w.start(session.environments)
+    w.join(timeout=5)
+    assert calls == ["prod", "prod"]
+
+
+def test_cancel_during_a_run_skips_the_remaining_environments():
+    session = _session(("first", "second"))
     q = queue.Queue()
     started = []
+    entered = threading.Event()
+    release = threading.Event()
 
     def fake_run(config, progress=None, cancel=None):
         started.append(config.name)
-        return _Result(paths=[])
+        if config.name == "first":
+            entered.set()
+            release.wait(timeout=5)
+        return _Result()
 
     w = worker.RunWorker(session, q, run_callable=fake_run)
-    w.cancel()          # cancelled before it starts
     w.start(session.environments)
+    assert entered.wait(timeout=5)
+    w.cancel()
+    release.set()
     w.join(timeout=5)
-    assert started == []
+
+    assert started == ["first"]
+    summary = [p for kind, p in _drain(q) if kind == worker.EVENT_RUN_FINISHED][0]
+    assert summary["cancelled"] is True
+    assert summary["skipped"] == 1
 
 
 def test_cancel_flag_is_passed_into_the_run():
@@ -228,3 +257,51 @@ def test_second_start_while_running_is_refused():
     finally:
         release.set()
         w.join(timeout=5)
+
+
+def test_run_result_error_is_redacted_before_it_reaches_the_queue():
+    session = _session()
+    q = queue.Queue()
+
+    def leaky_run(config, progress=None, cancel=None):
+        return _Result(error="ClientError: bad request, secret=SUPERSECRETVALUE")
+
+    r = redact.Redactor()
+    r.add("SUPERSECRETVALUE")
+    w = worker.RunWorker(session, q, run_callable=leaky_run, redactor=r)
+    w.start(session.environments)
+    w.join(timeout=5)
+
+    details = [p["detail"] for kind, p in _drain(q) if kind == worker.EVENT_ENV_FINISHED]
+    assert details and all("SUPERSECRETVALUE" not in d for d in details)
+    assert "SUPERSECRETVALUE" not in session.environments[0].status_detail
+
+
+def test_empty_environment_list_still_posts_a_terminal_event():
+    session, q = st.SessionState(), queue.Queue()
+    w = worker.RunWorker(session, q)
+    w.start([])
+    w.join(timeout=5)
+    kinds = [kind for kind, _ in _drain(q)]
+    assert kinds == [worker.EVENT_RUN_FINISHED]
+
+
+def test_a_config_error_fails_only_that_environment():
+    """SessionState.config_for raises when the ignore file is missing."""
+    session = _session(("bad", "good"))
+    session.environments[0].override_policy = st.GlobalOptions(ignore_file="no-such-file.txt")
+    q = queue.Queue()
+    ran = []
+
+    def fake_run(config, progress=None, cancel=None):
+        ran.append(config.name)
+        return _Result()
+
+    w = worker.RunWorker(session, q, run_callable=fake_run)
+    w.start(session.environments)
+    w.join(timeout=5)
+
+    assert ran == ["good"]
+    assert session.environments[0].status == st.FAILED
+    kinds = [kind for kind, _ in _drain(q)]
+    assert kinds[-1] == worker.EVENT_RUN_FINISHED
