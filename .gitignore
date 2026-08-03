@@ -4,3 +4,7 @@ __pycache__/
 *.xlsx
 .env
 .superpowers/
+build/
+dist/
+*.spec.bak
+.buildvenv/
