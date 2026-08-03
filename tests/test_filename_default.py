@@ -151,6 +151,24 @@ def test_main_returns_2_when_one_of_three_writes_fails(mock_awsapi, tmp_path, mo
         assert f.exists()
 
 
+@patch("inspector_report.runner.awsapi")
+def test_main_prints_the_error_when_no_reports_were_written(mock_awsapi, tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    mock_awsapi.make_session.return_value = MagicMock()
+    mock_awsapi.get_account_id.return_value = "111"
+    mock_awsapi.fetch_findings.return_value = []
+    mock_awsapi.fetch_all_ecr_repos.return_value = set()
+    mock_awsapi.fetch_ecr_images.return_value = {}
+    mock_awsapi.describe_error.side_effect = lambda e: str(e)
+
+    with patch("inspector_report.runner.excel.write_report", side_effect=OSError("disk full")), \
+         patch("inspector_report.runner.excel.write_ecr_cleanup_report", side_effect=OSError("disk full")):
+        code = cli.main([])
+
+    assert code == 1
+    assert "Error:" in capsys.readouterr().err
+
+
 def test_config_from_args_maps_every_flag(tmp_path):
     args = cli.parse_args([
         "--output", "custom.xlsx",

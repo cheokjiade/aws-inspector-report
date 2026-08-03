@@ -158,6 +158,29 @@ CVE-2024-5678  # false positive on alpine-3.18
 CVE-2024-9999
 ```
 
+## Desktop application
+
+For interactive use across several AWS accounts in one sitting:
+
+```bash
+python gui.py
+```
+
+Add one environment per AWS account, paste the credentials your SSO portal or
+`aws configure export-credentials --format env` gives you into the paste box,
+press **Test connection** to confirm the account, then **Run all**.
+
+- Credentials are held in memory only. They are never written to disk and never
+  appear in the log.
+- Environment names, regions, output folders and report options are remembered
+  between sessions; credentials are not, so each session starts with a paste.
+- Environments run one at a time. A failure in one does not stop the others.
+- Because credentials are short-lived, an environment that has gone stale is
+  flagged before you press Run — but the flag is advisory, and an expired-looking
+  environment can still be run.
+
+The command line is unchanged and remains the right tool for scheduled runs.
+
 ## Output
 
 A single run produces up to three Excel workbooks. All of them are written at the end of the run, after every AWS call has finished — a run killed partway through leaves either the previous run's files untouched or nothing at all, never a partially-populated report.

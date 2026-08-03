@@ -52,6 +52,7 @@ class InspectorReportApp:
 
         self._build_menu()
         self._build_layout()
+        root.report_callback_exception = self._on_tk_exception
 
         if self.session.environments:
             first = self.session.environments[0]
@@ -312,11 +313,18 @@ class InspectorReportApp:
 
     def _log_exception(self, context, exc):
         """Write a handler failure to the log rather than losing it to a dead
-        poll loop or a console nobody's watching. Task 5's planned
-        root.report_callback_exception hook is meant to reuse this same
-        format for Tk callback failures outside the poll loops."""
+        poll loop or a console nobody's watching. Reused by _on_tk_exception
+        for Tk callback failures outside the poll loops."""
         detail = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
         self._log_line("", "{}: {}".format(context, self._redactor.scrub(detail)), level="error")
+
+    def _on_tk_exception(self, exc_type, exc_value, traceback_obj):
+        """Send Tk callback failures to the log rather than the dead stderr.
+
+        Wired to root.report_callback_exception in __init__. Reuses
+        _log_exception's formatting rather than duplicating it here."""
+        del exc_type, traceback_obj  # exc_value carries both via __traceback__
+        self._log_exception("Unhandled Tk callback exception", exc_value)
 
     def _timestamp(self):
         return datetime.now().strftime("%H:%M:%S")
