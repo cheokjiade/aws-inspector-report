@@ -15,6 +15,21 @@ from ..runner import RunConfig
 SEVERITY_LEVELS = ["CRITICAL", "HIGH", "MEDIUM", "LOW", "UNTRIAGED"]
 STATUS_LEVELS = ["ACTIVE", "SUPPRESSED", "CLOSED"]
 
+# "UNTRIAGED" is this app's own display label for whatever Inspector doesn't
+# classify as CRITICAL/HIGH/MEDIUM/LOW (see processing.normalize_findings) -
+# in practice, findings Inspector marks INFORMATIONAL or leaves unlabeled.
+# Inspector's ListFindings filter has no "UNTRIAGED" severity value to match
+# against (the CLI's --severity choices are CRITICAL/HIGH/MEDIUM/LOW/
+# INFORMATIONAL for exactly this reason - cli.py), so sending "UNTRIAGED"
+# straight through as a filter value matches nothing and silently returns
+# zero findings. Translate the UI label to the value the API understands
+# right before it leaves this module.
+_API_SEVERITY = {"UNTRIAGED": "INFORMATIONAL"}
+
+
+def _severities_for_api(levels):
+    return [_API_SEVERITY.get(level, level) for level in levels]
+
 NOT_CONFIGURED = "not_configured"
 VERIFIED = "verified"
 EXPIRED = "expired"
@@ -337,7 +352,7 @@ class SessionState:
             region=env.credentials.region,
             output_dir=self.output_dir_for(env),
             output_name=None,
-            severities=tuple(policy.effective_severities()),
+            severities=tuple(_severities_for_api(policy.effective_severities())),
             repos=tuple(env.override_repos or ()),
             statuses=tuple(policy.statuses),
             history_days=policy.history_days,

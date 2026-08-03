@@ -244,6 +244,17 @@ def test_config_for_partial_severity_selection_filters():
     assert list(session.config_for(env).severities) == ["CRITICAL", "HIGH"]
 
 
+def test_config_for_translates_untriaged_to_the_apis_informational_value():
+    """UNTRIAGED is this app's own display label (see processing.normalize_
+    findings); Inspector's ListFindings filter only understands INFORMATIONAL
+    for what the UI shows as "Untriaged" - sending "UNTRIAGED" straight
+    through would silently match zero findings."""
+    session = st.SessionState()
+    env = _verified_env(session)
+    session.options.severities = ["CRITICAL", "UNTRIAGED"]
+    assert list(session.config_for(env).severities) == ["CRITICAL", "INFORMATIONAL"]
+
+
 def test_config_for_inherits_global_options():
     session = st.SessionState()
     env = _verified_env(session)
