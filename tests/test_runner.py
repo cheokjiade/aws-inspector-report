@@ -205,9 +205,11 @@ def test_cancelled_run_marks_the_latest_report_untrustworthy(aws, tmp_path):
 
     result = runner.run(_config(tmp_path), cancel=cancel)
     latest = [p for p in result.paths if p.endswith("-latest.xlsx")]
-    if latest:
-        ws = openpyxl.load_workbook(latest[0])[RUN_ISSUES_SHEET]
-        assert ws.cell(2, 1).value.endswith("No")
+    # Previously wrapped in "if latest:" and passed vacuously when the list was
+    # empty - assert the file actually exists before asserting anything about it.
+    assert latest, "expected a partial -latest.xlsx to still be written"
+    ws = openpyxl.load_workbook(latest[0])[RUN_ISSUES_SHEET]
+    assert ws.cell(2, 1).value.endswith("No")
 
 
 def test_write_failure_permission_error_is_translated(aws, tmp_path):

@@ -287,6 +287,30 @@ def test_fetch_ecr_images_reports_per_repo_errors_and_continues():
     assert result["present"][0]["digest"] == "sha256:b"
 
 
+def test_fetch_ecr_images_stops_when_cancelled_between_repositories():
+    """cancel is checked once per repository, before that repository's pages are
+    fetched (awsapi.py:181-183) - a repository already in progress finishes, but no
+    further repository is started once cancellation is observed."""
+    session = MagicMock()
+    client = MagicMock()
+    paginator = MagicMock()
+    session.client.return_value = client
+    client.get_paginator.return_value = paginator
+    paginator.paginate.return_value = [{"imageDetails": [
+        {"imageDigest": "sha256:a", "imagePushedAt": "PUSHED"},
+    ]}]
+    calls = []
+
+    def cancel():
+        calls.append(1)
+        return len(calls) > 1  # False before "first", True before "second"
+
+    result = awsapi.fetch_ecr_images(session, ["first", "second", "third"], cancel=cancel)
+    assert "first" in result
+    assert "second" not in result
+    assert "third" not in result
+
+
 def test_fetch_ecr_images_stops_on_credential_error():
     session = MagicMock()
     client = MagicMock()

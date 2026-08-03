@@ -85,6 +85,41 @@ def test_per_repo_sheet_headers(report_file):
     assert headers == ["S/N", "Title", "Remediation", "Severity", "First Discovered", "Vulnerability ID"]
 
 
+def test_per_repo_sheet_all_eight_headers_and_tags_in_use_values(tmp_path):
+    """test_per_repo_sheet_headers above only reads range(1, 7) and would still pass
+    against the old 6-column layout - this asserts the full 8-column header row plus
+    actual Tags/In Use cell values for a finding that has them."""
+    findings = [{
+        "repo": "app-a",
+        "severity": "HIGH",
+        "title": "A vulnerability.",
+        "remediation": "Update the package.",
+        "first_observed": datetime(2024, 6, 1, tzinfo=timezone.utc),
+        "age_days": 10,
+        "age_bucket": "< 30 days",
+        "vulnerability_id": "CVE-2024-0001",
+        "tags": ["v1.2", "prod"],
+        "in_use": True,
+    }]
+    output = str(tmp_path / "tags_in_use.xlsx")
+    write_report(
+        output,
+        build_severity_summary(findings),
+        build_repo_summary(findings),
+        build_repo_findings(findings),
+    )
+    wb = openpyxl.load_workbook(output)
+    ws = wb["app-a"]
+    headers = [ws.cell(1, c).value for c in range(1, 9)]
+    assert headers == [
+        "S/N", "Title", "Remediation", "Severity", "First Discovered",
+        "Vulnerability ID", "Tags", "In Use",
+    ]
+    row = [ws.cell(2, c).value for c in range(1, 9)]
+    assert row[6] == "v1.2, prod"
+    assert row[7] == "Yes"
+
+
 def test_per_repo_sheet_includes_vuln_id(report_file):
     wb = openpyxl.load_workbook(report_file)
     ws = wb["app-a"]
