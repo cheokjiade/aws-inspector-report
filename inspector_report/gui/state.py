@@ -28,6 +28,23 @@ FAILED = "failed"
 # authority on expiry is always the AWS error.
 ASSUMED_LIFETIME = timedelta(hours=2)
 
+# Below this much known remaining lifetime, the app warns in the log before
+# starting a run against the credentials.
+LOW_LIFETIME_WARNING = timedelta(minutes=15)
+
+MIN_HISTORY_DAYS = 1
+MAX_HISTORY_DAYS = 3650
+
+
+def parse_csv_list(text):
+    """Split a comma-separated field into a clean list, dropping blanks.
+
+    Shared by every widget that edits a comma-separated list (repo overrides,
+    ignored CVEs) so the parsing rule lives in one testable place.
+    """
+    items = [item.strip() for item in (text or "").split(",")]
+    return [item for item in items if item]
+
 
 @dataclass
 class GlobalOptions:
@@ -55,6 +72,26 @@ class GlobalOptions:
             return []
         return list(self.severities)
 
+    def set_history_days(self, value):
+        """Coerce and clamp a history-days value from user input.
+
+        Accepts anything int()/float() can parse; on failure the existing
+        value is kept rather than reset to a default - a Spinbox can hand
+        back stray text mid-edit. Returns the value actually applied so the
+        caller can reflect it back onto the widget.
+        """
+        try:
+            value = int(float(value))
+        except (TypeError, ValueError):
+            value = self.history_days
+        self.history_days = max(MIN_HISTORY_DAYS, min(MAX_HISTORY_DAYS, value))
+        return self.history_days
+
+    def set_output_dir(self, value):
+        """Blank means 'here' - the CLI's own default, kept consistent in the GUI."""
+        self.output_dir = (value or "").strip() or "."
+        return self.output_dir
+
 
 class Environment:
     """One AWS account's credentials, settings and last run outcome."""
@@ -74,8 +111,18 @@ class Environment:
         self.remembered_region = ""
 
     def apply_paste(self, text):
-        """Parse pasted credentials. Returns the parser's warnings."""
+        """Parse pasted credentials. Returns the parser's warnings.
+
+        A paste that yields no recognised field leaves the existing credentials
+        alone: the pasted block is often the only copy of a short-lived
+        credential, so an empty box or a stray Ctrl+V must not destroy it.
+        """
         result = parse_credentials_block(text)
+        creds = result.credentials
+        if not (creds.access_key or creds.secret_key or creds.session_token or creds.region):
+            return list(result.warnings) + [
+                "Nothing recognisable was pasted; the existing credentials were kept."
+            ]
         self.credentials = result.credentials
         self.account_id = ""
         self.status = NOT_CONFIGURED
@@ -84,6 +131,19 @@ class Environment:
         if result.credentials.region:
             self.remembered_region = result.credentials.region
         return result.warnings
+
+    def set_region(self, value):
+        """Update the region on the current credentials and remember it.
+
+        A blank region is applied to the credentials (clearing it) but does
+        not overwrite remembered_region - there is nothing worth remembering
+        about "no region".
+        """
+        value = (value or "").strip()
+        self.credentials = replace(self.credentials, region=value)
+        if value:
+            self.remembered_region = value
+        return self.credentials
 
     def mark_verified(self, account_id, now=None):
         self.account_id = account_id
@@ -102,9 +162,13 @@ class Environment:
         _format_status()'s account/expiry line outlive a failed re-test.
         credentials.is_complete is untouched, so can_run() stays True - AWS,
         not this test, is the authority on whether the credentials actually work.
+        Also clears result_paths/issue_count: otherwise the detail pane would
+        show "Reports written: ..." from a previous run next to a failure status.
         """
         self.account_id = ""
         self.verified_at = None
+        self.result_paths = []
+        self.issue_count = 0
         self.status = FAILED
         self.status_detail = message
 
@@ -146,6 +210,18 @@ class Environment:
             return False
         return (now or datetime.now(timezone.utc)) > expiry
 
+    def remaining_lifetime(self, now=None):
+        """Time left before the best known expiry, or None when there is none.
+
+        Can be negative once expiry has passed - "remaining" then just reads
+        as time overdue, which is still useful to a caller comparing against
+        a warning threshold.
+        """
+        expiry = self.expires_at()
+        if expiry is None:
+            return None
+        return expiry - (now or datetime.now(timezone.utc))
+
     def can_run(self):
         """Runnable once the credentials are complete.
 
@@ -172,6 +248,27 @@ class SessionState:
     def remove_environment(self, env):
         if env in self.environments:
             self.environments.remove(env)
+
+    def rename_environment(self, env, name):
+        """Rename env, keeping every environment's name unique.
+
+        Run events are matched back to their environment by name (as well as
+        by object identity, belt and suspenders), so two environments sharing
+        a name would refresh each other's pane. A blank name is rejected and
+        the previous name is kept rather than leaving the environment nameless.
+        """
+        name = (name or "").strip()
+        if not name or name == env.name:
+            return env.name
+        env.name = self._unique_name(name)
+        return env.name
+
+    def enable_output_dir_override(self, env):
+        """Turn on this environment's output-folder override, seeded from its
+        current value (if any) or the global default - so the box never opens
+        empty next to a folder that's actually in effect."""
+        env.override_output_dir = self.output_dir_for(env)
+        return env.override_output_dir
 
     def duplicate_environment(self, env):
         """Copy settings, never credentials - a second account needs its own."""

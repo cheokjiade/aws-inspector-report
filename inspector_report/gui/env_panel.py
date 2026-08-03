@@ -10,12 +10,11 @@ import os
 import subprocess
 import sys
 import tkinter as tk
-from dataclasses import replace
 from datetime import datetime, timezone
 from tkinter import filedialog, messagebox, ttk
 
 from .options_panel import OptionsPanel
-from .state import VERIFIED, GlobalOptions
+from .state import VERIFIED, GlobalOptions, parse_csv_list
 
 # Not an exhaustive region list - just enough to make the common cases a
 # dropdown pick instead of hand typing. The combobox stays editable so an
@@ -184,11 +183,12 @@ class EnvListPanel(ttk.Frame):
 class EnvDetailPanel(ttk.Frame):
     """The right-hand pane: one environment's name, credentials, options and results."""
 
-    def __init__(self, master, session, on_change, on_test_connection):
+    def __init__(self, master, session, on_change, on_test_connection, register_secrets=None):
         ttk.Frame.__init__(self, master)
         self._session = session
         self._on_change = on_change or (lambda: None)
         self._on_test_connection = on_test_connection
+        self._register_secrets = register_secrets or (lambda credentials: None)
         self._env = None
         self._busy = False
         self._secret_shown = False
@@ -410,6 +410,13 @@ class EnvDetailPanel(ttk.Frame):
         self._override_repos_entry.configure(
             state=(tk.NORMAL if (editable and has_repos_override) else tk.DISABLED))
 
+        # The embedded override-policy panel is its own OptionsPanel with its
+        # own widgets - refresh() must (re)apply busy to it too, both when it
+        # is freshly created above and when a later refresh happens mid-run
+        # (e.g. switching to another environment while a run is in flight).
+        if self._policy_panel is not None:
+            self._policy_panel.set_busy(self._busy)
+
         self._update_test_button_state()
 
     def _reset_reveal(self):
@@ -446,7 +453,8 @@ class EnvDetailPanel(ttk.Frame):
     def _write_name(self):
         if self._env is None or self._busy:
             return
-        self._env.name = self._name_var.get().strip()
+        self._session.rename_environment(self._env, self._name_var.get())
+        self.refresh()
         self._on_change()
 
     # --- paste ---
@@ -456,6 +464,7 @@ class EnvDetailPanel(ttk.Frame):
             return
         text = self._paste_text.get("1.0", "end-1c")
         warnings = self._env.apply_paste(text)
+        self._register_secrets(self._env.credentials)
         self._replace_paste_box_text("")
         self._paste_warnings_var.set("\n".join(warnings))
         self.refresh()
@@ -477,10 +486,7 @@ class EnvDetailPanel(ttk.Frame):
     def _write_region(self):
         if self._env is None or self._busy:
             return
-        value = self._region_var.get().strip()
-        self._env.credentials = replace(self._env.credentials, region=value)
-        if value:
-            self._env.remembered_region = value
+        self._env.set_region(self._region_var.get())
         self._on_change()
 
     # --- test connection ---
@@ -498,9 +504,8 @@ class EnvDetailPanel(ttk.Frame):
         if self._override_output_var.get():
             self._override_output_entry.configure(state=tk.NORMAL)
             self._override_output_browse.configure(state=tk.NORMAL)
-            value = self._env.override_output_dir or self._session.options.output_dir
+            value = self._session.enable_output_dir_override(self._env)
             self._override_output_dir_var.set(value)
-            self._env.override_output_dir = value
         else:
             self._override_output_entry.configure(state=tk.DISABLED)
             self._override_output_browse.configure(state=tk.DISABLED)
@@ -537,9 +542,7 @@ class EnvDetailPanel(ttk.Frame):
     def _write_repos_override(self):
         if self._env is None or self._busy or not self._override_repos_var.get():
             return
-        raw = self._override_repos_text_var.get()
-        repos = [item.strip() for item in raw.split(",")]
-        self._env.override_repos = [item for item in repos if item]
+        self._env.override_repos = parse_csv_list(self._override_repos_text_var.get())
         self._on_change()
 
     def _toggle_policy_override(self):

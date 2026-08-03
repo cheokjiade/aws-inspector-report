@@ -11,6 +11,7 @@ import threading
 from ..runner import run as default_run
 from .redact import Redactor
 from .state import FAILED as _FAILED
+from .state import LOW_LIFETIME_WARNING
 
 EVENT_PROGRESS = "progress"
 EVENT_ENV_STARTED = "env_started"
@@ -65,9 +66,10 @@ class RunWorker:
     def _post(self, kind, payload):
         self._queue.put((kind, payload))
 
-    def _emit_progress(self, env_name, event):
+    def _emit_progress(self, env_name, event, env_obj=None):
         self._post(EVENT_PROGRESS, {
             "env": env_name,
+            "env_obj": env_obj,
             "level": getattr(event, "level", "info"),
             "message": self._redactor.scrub(getattr(event, "message", str(event))),
         })
@@ -79,22 +81,31 @@ class RunWorker:
                 if self._cancel.is_set():
                     skipped += 1
                     continue
-                if not env.can_run():
+                errors = self._session.validation_errors(env)
+                if errors:
                     skipped += 1
                     self._post(EVENT_PROGRESS, {
-                        "env": env.name, "level": "warning",
-                        "message": "Skipped: credentials are incomplete.",
+                        "env": env.name, "env_obj": env, "level": "warning",
+                        "message": "Skipped: {}".format(errors[0]),
                     })
                     continue
 
+                remaining = env.remaining_lifetime()
+                if remaining is not None and remaining < LOW_LIFETIME_WARNING:
+                    self._post(EVENT_PROGRESS, {
+                        "env": env.name, "env_obj": env, "level": "warning",
+                        "message": "Starting with less than 15 minutes of known "
+                                   "credential lifetime remaining.",
+                    })
+
                 env.mark_running()
                 self._redactor.add_credentials(env.credentials)
-                self._post(EVENT_ENV_STARTED, {"env": env.name})
+                self._post(EVENT_ENV_STARTED, {"env": env.name, "env_obj": env})
 
                 try:
                     result = self._run(
                         self._session.config_for(env),
-                        progress=lambda event, name=env.name: self._emit_progress(name, event),
+                        progress=lambda event, name=env.name, obj=env: self._emit_progress(name, event, obj),
                         cancel=self._cancel.is_set,
                     )
                 except Exception as exc:                      # unexpected: never leave RUNNING
@@ -105,7 +116,7 @@ class RunWorker:
                     env.status = _FAILED
                     failed += 1
                     self._post(EVENT_PROGRESS, {
-                        "env": env.name, "level": "error",
+                        "env": env.name, "env_obj": env, "level": "error",
                         "message": self._redactor.scrub("Unexpected failure: {}".format(exc)),
                     })
                 else:
@@ -124,7 +135,7 @@ class RunWorker:
                         succeeded += 1
 
                 self._post(EVENT_ENV_FINISHED, {
-                    "env": env.name, "status": env.status,
+                    "env": env.name, "env_obj": env, "status": env.status,
                     "detail": self._redactor.scrub(env.status_detail),
                     "paths": list(env.result_paths), "issues": env.issue_count,
                 })

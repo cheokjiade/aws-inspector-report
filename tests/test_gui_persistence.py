@@ -90,7 +90,7 @@ def test_load_of_wrong_shape_returns_false(tmp_path):
     assert persistence.load(session, str(path)) is False
 
 
-def test_save_is_atomic_leaving_no_temp_file(tmp_path):
+def test_successful_save_leaves_exactly_one_file(tmp_path):
     path = str(tmp_path / "session.json")
     persistence.save(_session_with_env(), path)
     assert [p.name for p in tmp_path.iterdir()] == ["session.json"]

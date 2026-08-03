@@ -1,7 +1,5 @@
 from datetime import datetime, timedelta, timezone
 
-import pytest
-
 from inspector_report.credentials import Credentials
 from inspector_report.gui import state as st
 
@@ -54,6 +52,48 @@ def test_apply_paste_resets_a_previously_verified_environment():
     assert env.account_id == ""
 
 
+def test_empty_paste_onto_a_verified_environment_keeps_its_credentials():
+    """An empty box (or a stray Ctrl+V with nothing on the clipboard) must not
+    destroy the only in-memory copy of a short-lived credential."""
+    session = st.SessionState()
+    env = _verified_env(session)
+    original_credentials = env.credentials
+    original_account_id = env.account_id
+    original_verified_at = env.verified_at
+    warnings = env.apply_paste("")
+    assert env.credentials == original_credentials
+    assert env.status == st.VERIFIED
+    assert env.account_id == original_account_id
+    assert env.verified_at == original_verified_at
+    assert len(warnings) == 1
+    assert "kept" in warnings[0].lower()
+
+
+def test_paste_of_pure_noise_onto_a_verified_environment_keeps_its_credentials():
+    session = st.SessionState()
+    env = _verified_env(session)
+    original_credentials = env.credentials
+    original_account_id = env.account_id
+    original_verified_at = env.verified_at
+    warnings = env.apply_paste("just some random text\nanother line\n")
+    assert env.credentials == original_credentials
+    assert env.status == st.VERIFIED
+    assert env.account_id == original_account_id
+    assert env.verified_at == original_verified_at
+    assert any("kept" in w.lower() for w in warnings)
+
+
+def test_paste_of_only_a_region_is_applied():
+    """A region alone is a recognised field, so it must not be treated as
+    "nothing recognisable"."""
+    session = st.SessionState()
+    env = _verified_env(session)
+    env.apply_paste("export AWS_DEFAULT_REGION=eu-west-1\n")
+    assert env.credentials.region == "eu-west-1"
+    assert env.status == st.NOT_CONFIGURED
+    assert env.account_id == ""
+
+
 def test_incomplete_paste_cannot_run():
     env = st.SessionState().add_environment("dev")
     env.apply_paste("export AWS_ACCESS_KEY_ID=ASIAEXAMPLE\n")
@@ -71,12 +111,17 @@ def test_verified_environment_can_run():
 def test_mark_test_failed_clears_verification():
     session = st.SessionState()
     env = _verified_env(session)
+    env.mark_finished(_result(paths=["a.xlsx"], issues=[object()], error=None))
     env.mark_test_failed("access key not valid in this region")
     assert env.status == st.FAILED
     assert env.account_id == ""
     assert env.verified_at is None
     assert "not valid" in env.status_detail
     assert env.can_run() is True      # credentials are still complete; AWS is the authority
+    # A stale "Reports written: ..." from the prior run must not linger next
+    # to a failure status.
+    assert env.result_paths == []
+    assert env.issue_count == 0
 
 
 # --- staleness ---
@@ -105,13 +150,30 @@ def test_refresh_staleness_flips_status_and_reports_what_changed():
     assert session.refresh_staleness(NOW + timedelta(hours=4)) == []
 
 
-def test_expired_environment_may_still_be_run_after_confirmation():
-    """Expiry is advisory - the AWS error is the authority."""
+def test_expired_environment_is_still_permitted_to_run():
+    """Expiry is advisory - the AWS error is the authority. The model permits
+    running an expired-looking environment; confirming with the user is
+    app.py's job (it prompts before starting a run that targets one), not
+    state.py's."""
     session = st.SessionState()
     env = _verified_env(session)
     session.refresh_staleness(NOW + timedelta(hours=3))
     assert env.status == st.EXPIRED
     assert env.can_run() is True
+
+
+def test_remaining_lifetime_counts_down_from_a_known_expiry():
+    env = st.SessionState().add_environment("dev")
+    env.apply_paste(COMPLETE_PASTE + "export AWS_CREDENTIAL_EXPIRATION=2026-08-03T13:00:00Z\n")
+    env.mark_verified("111", NOW)
+    assert env.remaining_lifetime(NOW + timedelta(minutes=45)) == timedelta(minutes=15)
+    # Past expiry: still returns a (negative) value rather than clamping to zero.
+    assert env.remaining_lifetime(NOW + timedelta(hours=2)) == timedelta(hours=-1)
+
+
+def test_remaining_lifetime_is_none_without_a_known_expiry():
+    env = st.SessionState().add_environment("dev")
+    assert env.remaining_lifetime() is None
 
 
 # --- run outcomes ---
@@ -138,6 +200,15 @@ def test_mark_finished_failed():
     assert "expired" in env.status_detail
 
 
+def test_mark_running_clears_results_from_a_prior_run():
+    env = _verified_env(st.SessionState())
+    env.mark_finished(_result(paths=["a.xlsx"], issues=[object()], error=None))
+    env.mark_running()
+    assert env.result_paths == []
+    assert env.issue_count == 0
+    assert env.status == st.RUNNING
+
+
 # --- config construction ---
 
 def test_config_for_uses_explicit_credentials_never_ambient():
@@ -156,6 +227,14 @@ def test_config_for_all_severities_selected_means_no_filter():
     env = _verified_env(session)
     session.options.severities = list(st.SEVERITY_LEVELS)
     assert list(session.config_for(env).severities) == []
+
+
+def test_effective_severities_returns_no_filter_for_a_superset_selection():
+    """A persisted file might carry an unknown extra level (schema drift); as
+    long as every known level is present, that is still "no filter", not a
+    narrower one."""
+    options = st.GlobalOptions(severities=list(st.SEVERITY_LEVELS) + ["SOMETHING_NEW"])
+    assert options.effective_severities() == []
 
 
 def test_config_for_partial_severity_selection_filters():
@@ -263,7 +342,6 @@ def test_all_severities_selected_is_valid_and_filters_nothing():
     session = st.SessionState()
     env = _verified_env(session)
     assert session.validation_errors(env) == []
-    assert list(session.config_for(env).severities) == []
 
 
 def test_unconfigured_environment_reports_a_credentials_problem():
@@ -326,12 +404,105 @@ def test_duplicating_twice_produces_distinct_names():
     assert first.name != second.name
 
 
+def test_rename_environment_changes_the_name():
+    session = st.SessionState()
+    env = session.add_environment("prod")
+    assert session.rename_environment(env, "production") == "production"
+    assert env.name == "production"
+
+
+def test_rename_environment_rejects_a_blank_name():
+    """Run events are matched back to an environment by name (as well as by
+    object identity); a blank name is refused rather than accepted and left
+    to collide with whatever else is unnamed."""
+    session = st.SessionState()
+    env = session.add_environment("prod")
+    assert session.rename_environment(env, "   ") == "prod"
+    assert env.name == "prod"
+
+
+def test_rename_environment_deduplicates_against_other_environments():
+    session = st.SessionState()
+    first = session.add_environment("prod")
+    second = session.add_environment("dev")
+    session.rename_environment(second, "prod")
+    assert second.name == "prod-2"
+    assert first.name == "prod"
+
+
 def test_refresh_staleness_leaves_a_running_environment_alone():
     session = st.SessionState()
     env = _verified_env(session)
     env.mark_running()
     assert session.refresh_staleness(NOW + timedelta(hours=3)) == []
     assert env.status == st.RUNNING
+
+
+# --- widget-facing helpers moved out of the Tk layer ---
+
+def test_parse_csv_list_splits_trims_and_drops_blanks():
+    assert st.parse_csv_list("a, b ,, c") == ["a", "b", "c"]
+
+
+def test_parse_csv_list_of_empty_text_is_empty():
+    assert st.parse_csv_list("") == []
+
+
+def test_set_history_days_clamps_to_the_valid_range():
+    options = st.GlobalOptions()
+    assert options.set_history_days(99999) == st.MAX_HISTORY_DAYS
+    assert options.history_days == st.MAX_HISTORY_DAYS
+    assert options.set_history_days(0) == st.MIN_HISTORY_DAYS
+    assert options.set_history_days(30) == 30
+
+
+def test_set_history_days_keeps_the_previous_value_on_bad_input():
+    options = st.GlobalOptions(history_days=45)
+    assert options.set_history_days("not a number") == 45
+    assert options.history_days == 45
+
+
+def test_set_output_dir_blank_defaults_to_the_current_directory():
+    options = st.GlobalOptions()
+    assert options.set_output_dir("   ") == "."
+    assert options.output_dir == "."
+
+
+def test_set_output_dir_trims_whitespace():
+    options = st.GlobalOptions()
+    assert options.set_output_dir("  E:/reports  ") == "E:/reports"
+
+
+def test_set_region_updates_credentials_and_remembered_region():
+    env = st.SessionState().add_environment("dev")
+    env.apply_paste(COMPLETE_PASTE)
+    env.set_region("eu-west-1")
+    assert env.credentials.region == "eu-west-1"
+    assert env.remembered_region == "eu-west-1"
+
+
+def test_set_region_blank_clears_credentials_region_but_keeps_remembered():
+    env = st.SessionState().add_environment("dev")
+    env.apply_paste(COMPLETE_PASTE)
+    env.set_region("")
+    assert env.credentials.region == ""
+    assert env.remembered_region == "us-east-1"
+
+
+def test_enable_output_dir_override_seeds_from_the_global_value_when_unset():
+    session = st.SessionState()
+    session.options.output_dir = "E:/reports"
+    env = session.add_environment("prod")
+    assert session.enable_output_dir_override(env) == "E:/reports"
+    assert env.override_output_dir == "E:/reports"
+
+
+def test_enable_output_dir_override_keeps_an_existing_value():
+    session = st.SessionState()
+    session.options.output_dir = "E:/reports"
+    env = session.add_environment("prod")
+    env.override_output_dir = "E:/prod-only"
+    assert session.enable_output_dir_override(env) == "E:/prod-only"
 
 
 # --- helpers ---

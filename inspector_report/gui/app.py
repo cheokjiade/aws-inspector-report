@@ -3,6 +3,7 @@
 import os
 import queue
 import threading
+import time
 import traceback
 import tkinter as tk
 from datetime import datetime, timezone
@@ -14,7 +15,7 @@ from .env_panel import EnvDetailPanel, EnvListPanel, mask_account_id
 from .log_panel import LogPanel
 from .options_panel import OptionsPanel
 from .redact import Redactor
-from .state import SessionState
+from .state import EXPIRED, SessionState
 from .worker import (EVENT_ENV_FINISHED, EVENT_ENV_STARTED, EVENT_PROGRESS,
                      EVENT_RUN_FINISHED, RunWorker)
 
@@ -111,7 +112,8 @@ class InspectorReportApp:
 
         right = ttk.Frame(top)
         self._env_detail = EnvDetailPanel(right, self.session, self._on_session_changed,
-                                           self._start_test_connection)
+                                           self._start_test_connection,
+                                           register_secrets=self._redactor.add_credentials)
         self._env_detail.pack(fill=tk.BOTH, expand=True)
         top.add(right, weight=3)
 
@@ -137,11 +139,13 @@ class InspectorReportApp:
         conflicts = self.session.duplicate_account_output_conflicts()
         if conflicts and not self._confirm_conflicts(conflicts):
             return
-        targets = self.session.runnable_environments()
-        if not targets:
+        if not self.session.runnable_environments():
             self._log_line("", self._nothing_runnable_message(), level="warning")
             return
-        self._start_run(targets)
+        # The full list, not just the runnable subset: worker.py is responsible
+        # for skipping unconfigured environments with an explicit log line, so
+        # they must reach it rather than vanish here.
+        self._start_run(self.session.environments)
 
     def _nothing_runnable_message(self):
         """Explain why Run all found nothing to do, instead of silently
@@ -181,22 +185,39 @@ class InspectorReportApp:
         ).format("\n".join(lines))
         return messagebox.askokcancel("Duplicate account and output folder", message)
 
+    def _confirm_expired(self, expired):
+        names = ", ".join(env.name for env in expired)
+        message = (
+            "These environments look expired based on their known credential "
+            "lifetime, but that clock is advisory - the AWS error, not this "
+            "heuristic, is the real authority:\n\n{}\n\nRun them anyway?"
+        ).format(names)
+        return messagebox.askokcancel("Expired-looking environment(s)", message)
+
     def _start_run(self, targets):
-        self._set_busy(True)
+        expired = [env for env in targets if env.status == EXPIRED]
+        if expired and not self._confirm_expired(expired):
+            return
+        self._set_busy(True, cancellable=True)
         self._worker.start(list(targets))
 
     def _cancel(self):
         self._worker.cancel()
         self._log_line("", "Cancellation requested; finishing the current environment...", level="warning")
 
-    def _set_busy(self, busy):
+    def _set_busy(self, busy, cancellable=False):
+        """Disable every control that a background run or test must own
+        exclusively. `cancellable` distinguishes the two things busy can mean:
+        Cancel actually stops a run, but there is nothing for it to cancel
+        during a Test connection, so it stays disabled there."""
         self._busy = busy
         state = tk.DISABLED if busy else tk.NORMAL
         self._run_all_btn.configure(state=state)
         self._run_this_btn.configure(state=state)
-        self._cancel_btn.configure(state=tk.NORMAL if busy else tk.DISABLED)
+        self._cancel_btn.configure(state=tk.NORMAL if (busy and cancellable) else tk.DISABLED)
         self._env_list.set_busy(busy)
         self._env_detail.set_busy(busy)
+        self._options_panel.set_busy(busy)
 
     # --- test connection (off the UI thread) ---
 
@@ -219,19 +240,24 @@ class InspectorReportApp:
 
         The credentials snapshot travels in the payload too, so the poller can
         tell a fresh result from a stale one once it's back on the UI thread.
+        Wrapped in try/finally, mirroring RunWorker._run_all: an exception
+        anywhere in here - including inside describe_error/scrub - must still
+        post something, or the UI is left busy forever with nothing to unstick it.
         """
         now = datetime.now(timezone.utc)
+        payload = {"env": env, "credentials": credentials, "ok": False,
+                   "message": "Unexpected error while testing the connection."}
         try:
             session = awsapi.make_session(credentials, credentials.region)
             account_id = awsapi.get_account_id(session)
         except Exception as exc:
             message = self._redactor.scrub(awsapi.describe_error(exc))
-            self._queue.put((EVENT_TEST_CONNECTION_RESULT,
-                             {"env": env, "credentials": credentials, "ok": False, "message": message}))
-            return
-        self._queue.put((EVENT_TEST_CONNECTION_RESULT,
-                         {"env": env, "credentials": credentials, "ok": True,
-                          "account_id": account_id, "now": now}))
+            payload = {"env": env, "credentials": credentials, "ok": False, "message": message}
+        else:
+            payload = {"env": env, "credentials": credentials, "ok": True,
+                       "account_id": account_id, "now": now}
+        finally:
+            self._queue.put((EVENT_TEST_CONNECTION_RESULT, payload))
 
     # --- queue polling (UI thread only) ---
 
@@ -257,7 +283,10 @@ class InspectorReportApp:
             self._log_line(payload.get("env", ""), payload["message"], level=payload.get("level", "info"))
         elif kind in (EVENT_ENV_STARTED, EVENT_ENV_FINISHED):
             self._env_list.refresh()
-            if self._selected_env is not None and self._selected_env.name == payload.get("env"):
+            # Compared by object identity, not name: names are user-editable
+            # and (before rename_environment enforced uniqueness) two
+            # environments could share one, which would refresh the wrong pane.
+            if self._selected_env is not None and self._selected_env is payload.get("env_obj"):
                 self._env_detail.refresh()
         elif kind == EVENT_RUN_FINISHED:
             self._set_busy(False)
@@ -268,29 +297,33 @@ class InspectorReportApp:
 
     def _apply_test_connection_result(self, payload):
         env = payload["env"]
-        # Credentials is a frozen dataclass, so == is a value comparison. If
-        # they no longer match what the test actually ran against, a re-paste
-        # landed while the test was in flight (or - belt and suspenders - some
-        # future path mutated credentials despite the busy-disabled paste box)
-        # and applying this result now would overwrite fresher state with a
-        # stale outcome.
-        if env.credentials != payload["credentials"]:
-            self._log_line(env.name,
-                            "Ignoring a connection test result for credentials that have since changed.",
-                            level="warning")
+        try:
+            # Credentials is a frozen dataclass, so == is a value comparison. If
+            # they no longer match what the test actually ran against, a re-paste
+            # landed while the test was in flight (or - belt and suspenders - some
+            # future path mutated credentials despite the busy-disabled paste box)
+            # and applying this result now would overwrite fresher state with a
+            # stale outcome.
+            if env.credentials != payload["credentials"]:
+                self._log_line(env.name,
+                                "Ignoring a connection test result for credentials that have since changed.",
+                                level="warning")
+                return
+            if payload["ok"]:
+                env.mark_verified(payload["account_id"], payload["now"])
+                self._log_line(env.name, "Connection verified (account {}).".format(
+                    mask_account_id(payload["account_id"])))
+            else:
+                env.mark_test_failed(payload["message"])
+                self._log_line(env.name, "Connection failed: {}".format(payload["message"]), level="error")
+            self._env_list.refresh()
+            if self._selected_env is env:
+                self._env_detail.refresh()
+        finally:
+            # In a finally: an exception anywhere above (a refresh() hitting a
+            # torn-down widget, for instance) must not leave every control
+            # disabled and Cancel wired to a worker that isn't running.
             self._set_busy(False)
-            return
-        if payload["ok"]:
-            env.mark_verified(payload["account_id"], payload["now"])
-            self._log_line(env.name, "Connection verified (account {}).".format(
-                mask_account_id(payload["account_id"])))
-        else:
-            env.mark_test_failed(payload["message"])
-            self._log_line(env.name, "Connection failed: {}".format(payload["message"]), level="error")
-        self._env_list.refresh()
-        if self._selected_env is env:
-            self._env_detail.refresh()
-        self._set_busy(False)
 
     def _poll_staleness(self):
         try:
@@ -385,7 +418,14 @@ class InspectorReportApp:
                 return
             self._worker.cancel()
             self._log_line("", "Cancelling before exit...", level="warning")
-            self._worker.join(timeout=CLOSE_JOIN_TIMEOUT_SECONDS)
+            # A single 30-second join() blocks this thread - which is also the
+            # Tk event loop - so the log line above would never actually paint
+            # and the window would report "Not Responding" for the whole wait.
+            # Polling with a short join lets root.update() keep pumping events.
+            deadline = time.monotonic() + CLOSE_JOIN_TIMEOUT_SECONDS
+            while self._worker.is_running() and time.monotonic() < deadline:
+                self._worker.join(0.1)
+                self.root.update()
             if self._worker.is_running():
                 # Bounded wait exceeded: never destroy the root while a workbook
                 # write might still be in flight without the user's informed OK.

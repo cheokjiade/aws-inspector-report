@@ -1,6 +1,9 @@
 import queue
 import threading
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 
+from inspector_report.credentials import Credentials
 from inspector_report.gui import redact, state as st, worker
 
 COMPLETE_PASTE = (
@@ -68,6 +71,51 @@ def test_redactor_clear_forgets_secrets():
     r.add("SUPERSECRETVALUE")
     r.clear()
     assert r.scrub("SUPERSECRETVALUE") == "SUPERSECRETVALUE"
+
+
+def test_add_credentials_registers_secret_and_token_but_not_the_access_key():
+    """The access key is not a secret; masking it too would make log lines
+    useless for telling environments apart."""
+    r = redact.Redactor()
+    creds = Credentials(access_key="ASIAEXAMPLEKEY12345", secret_key="SUPERSECRETVALUE",
+                         session_token="TOKENVALUE123SUFFIX", region="us-east-1")
+    r.add_credentials(creds)
+    scrubbed = r.scrub("access={} secret={} token={}".format(
+        creds.access_key, creds.secret_key, creds.session_token))
+    assert scrubbed == "access={} secret=*** token=***".format(creds.access_key)
+
+
+def test_add_and_scrub_are_mutually_exclusive():
+    """add() runs on the UI thread while scrub() runs on the worker thread as
+    progress streams in; both must serialise on the same lock so scrub()
+    never iterates the secret set while add() is mutating it.
+
+    A raw timing-based stress test cannot reliably reproduce the underlying
+    "Set changed size during iteration" race under CPython's GIL - a single
+    sorted() call over a small set with a C-level key function runs to
+    completion without yielding the GIL in practice - so the guarantee is
+    checked directly instead: while add() holds the lock, a concurrent
+    scrub() call must block until it is released.
+    """
+    r = redact.Redactor()
+    r.add("SUPERSECRETVALUE")
+
+    r._lock.acquire()
+    try:
+        done = threading.Event()
+
+        def do_scrub():
+            r.scrub("token=SUPERSECRETVALUE")
+            done.set()
+
+        t = threading.Thread(target=do_scrub)
+        t.start()
+        assert not done.wait(timeout=0.2)   # blocked on the lock we're holding
+    finally:
+        r._lock.release()
+
+    assert done.wait(timeout=5)
+    t.join(timeout=5)
 
 
 # --- worker ---
@@ -305,3 +353,88 @@ def test_a_config_error_fails_only_that_environment():
     assert session.environments[0].status == st.FAILED
     kinds = [kind for kind, _ in _drain(q)]
     assert kinds[-1] == worker.EVENT_RUN_FINISHED
+
+
+def test_run_all_skips_unconfigured_environments_and_reports_the_reason():
+    """Run all must pass its whole target list to the worker rather than
+    pre-filtering: only the worker's skip-and-log branch tells the user which
+    environments were left out and why."""
+    session = _session(("prod",))
+    session.add_environment("empty")   # never pasted - cannot run
+    q = queue.Queue()
+    ran = []
+
+    def fake_run(config, progress=None, cancel=None):
+        ran.append(config.name)
+        return _Result()
+
+    w = worker.RunWorker(session, q, run_callable=fake_run)
+    w.start(session.environments)
+    w.join(timeout=5)
+
+    assert ran == ["prod"]
+    events = _drain(q)
+    warnings = [p for kind, p in events if kind == worker.EVENT_PROGRESS and p["level"] == "warning"]
+    assert len(warnings) == 1
+    assert warnings[0]["env"] == "empty"
+    assert warnings[0]["message"].startswith("Skipped:")
+    summary = [p for kind, p in events if kind == worker.EVENT_RUN_FINISHED][0]
+    assert summary["skipped"] == 1
+    assert summary["succeeded"] == 1
+
+
+def test_env_started_and_finished_payloads_carry_the_environment_object():
+    """Names are user-editable; app.py routes worker events back to the
+    correct pane by comparing the Environment object, not the name string."""
+    session = _session(("prod",))
+    q = queue.Queue()
+
+    def fake_run(config, progress=None, cancel=None):
+        return _Result(paths=["a.xlsx"])
+
+    w = worker.RunWorker(session, q, run_callable=fake_run)
+    w.start(session.environments)
+    w.join(timeout=5)
+
+    events = _drain(q)
+    started = [p for kind, p in events if kind == worker.EVENT_ENV_STARTED][0]
+    finished = [p for kind, p in events if kind == worker.EVENT_ENV_FINISHED][0]
+    assert started["env_obj"] is session.environments[0]
+    assert finished["env_obj"] is session.environments[0]
+
+
+def test_worker_warns_before_starting_an_environment_with_low_remaining_lifetime():
+    session = st.SessionState()
+    env = session.add_environment("prod")
+    env.apply_paste(COMPLETE_PASTE)
+    near_expiry = datetime.now(timezone.utc) + timedelta(minutes=5)
+    env.credentials = replace(env.credentials, expires_at=near_expiry)
+    env.mark_verified("111")
+    q = queue.Queue()
+
+    def fake_run(config, progress=None, cancel=None):
+        return _Result()
+
+    w = worker.RunWorker(session, q, run_callable=fake_run)
+    w.start(session.environments)
+    w.join(timeout=5)
+
+    warnings = [p["message"] for kind, p in _drain(q)
+                if kind == worker.EVENT_PROGRESS and p["level"] == "warning"]
+    assert any("15 minutes" in m for m in warnings)
+
+
+def test_worker_does_not_warn_when_remaining_lifetime_is_comfortable():
+    session = _session(("prod",))    # no expiry pasted -> ASSUMED_LIFETIME (2h) from mark_verified
+    q = queue.Queue()
+
+    def fake_run(config, progress=None, cancel=None):
+        return _Result()
+
+    w = worker.RunWorker(session, q, run_callable=fake_run)
+    w.start(session.environments)
+    w.join(timeout=5)
+
+    warnings = [p["message"] for kind, p in _drain(q)
+                if kind == worker.EVENT_PROGRESS and p["level"] == "warning"]
+    assert not any("15 minutes" in m for m in warnings)
