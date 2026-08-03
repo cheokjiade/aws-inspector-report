@@ -28,6 +28,29 @@ def test_main_uses_default_filename(mock_awsapi, tmp_path, monkeypatch, capsys):
 
 
 @patch("inspector_report.runner.awsapi")
+def test_relative_output_prints_and_returns_the_bare_name(mock_awsapi, tmp_path, monkeypatch, capsys):
+    """runner.py joins the CLI's output_dir='.' with the filename unnormalised, which
+    used to print './myreport.xlsx' (or '.\\myreport.xlsx' on Windows) where the old
+    single-file report.py printed the bare name."""
+    monkeypatch.chdir(tmp_path)
+    mock_awsapi.make_session.return_value = MagicMock()
+    mock_awsapi.get_account_id.return_value = "111"
+    mock_awsapi.fetch_findings.return_value = []
+    mock_awsapi.fetch_all_ecr_repos.return_value = set()
+    mock_awsapi.fetch_ecr_images.return_value = {}
+    mock_awsapi.describe_error.side_effect = lambda e: str(e)
+
+    exit_code = cli.main(["--output", "myreport.xlsx"])
+    captured = capsys.readouterr()
+
+    assert exit_code == 0
+    assert "myreport.xlsx" in captured.out
+    assert "./myreport.xlsx" not in captured.out
+    assert ".\\myreport.xlsx" not in captured.out
+    assert (tmp_path / "myreport.xlsx").exists()
+
+
+@patch("inspector_report.runner.awsapi")
 def test_main_returns_2_when_the_run_had_issues(mock_awsapi, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     mock_awsapi.make_session.return_value = MagicMock()

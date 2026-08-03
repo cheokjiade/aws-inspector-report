@@ -50,9 +50,26 @@ Generate Excel workbooks summarizing ECR container image vulnerability findings 
 
 ## Outputs
 
+All three reports for a run are written at the end, only after every AWS call has
+completed (findings, then the ECR sweep). Nothing is written incrementally as data
+arrives, so a hard kill mid-run leaves either the previous run's files untouched or
+nothing at all — never a main report reflecting only part of a run.
+
+Each workbook is saved atomically: it is written to a temporary file in the target
+directory first, then moved into place. A save interrupted partway (crash, disk full)
+cannot leave a truncated file sitting under a valid report name — history lookup would
+otherwise treat a half-written `-latest.xlsx` as a legitimate report with zero entries.
+
 ### 1. Main report — `{account_id}-inspector-report-{YYMMDD}-{HHmm}.xlsx`
 
 All findings matching the filters.
+
+When `--output` is not given, the default filename is de-duplicated: if a report set
+with that name already exists (a same-minute re-run), a `-2`, `-3`, ... suffix is
+appended before the extension so the previous run's files — including the
+`-latest.xlsx` history depends on — are never overwritten. An explicit `--output`
+is never de-duplicated and overwrites on every run, as it always did; anything
+downstream reading a fixed filename must keep seeing the same path.
 
 **Sheets**
 - `Severity Summary` — counts by severity × age bucket, with Total columns
@@ -159,7 +176,7 @@ When `--ignore-cve` and/or `--ignore-file` are supplied, every normalized findin
 
 ### Sheet name collisions
 
-Excel sheet names are limited to 31 characters. Per-repo sheets use the repository name truncated to 31 chars. On collision, a `_2`, `_3`, etc. suffix is appended, with the base further truncated to keep total length ≤ 31.
+Excel sheet names are limited to 31 characters and reject the characters `\ / * ? : [ ]` (ECR repositories may be namespaced, e.g. `team/app`, which would otherwise raise when creating the sheet). Per-repo sheet names first have those characters replaced with `-`, then are truncated to 31 chars. On collision, a `_2`, `_3`, etc. suffix is appended, with the base further truncated to keep total length ≤ 31.
 
 The write order and collision-resolution algorithm must remain synchronized between writing sheets and reading them back for history lookup — repository names in the `Repository Summary` sheet are the source of truth for reconstructing sheet names during reads.
 
@@ -171,9 +188,11 @@ The write order and collision-resolution algorithm must remain synchronized betw
 | `ecr:DescribeRepositories` fails | Repository set falls back to repos derived from current findings; an issue is recorded. History remains trustworthy — only zero-finding repos are dropped, so no finding reaching `-latest.xlsx` is affected |
 | `ecr:DescribeImages` fails for a specific repo | That repo's cleanup data is empty, an issue names the repo, and the report is marked untrustworthy for history. A credential failure stops the sweep instead of repeating for every remaining repo |
 | `--ignore-file` path does not exist or is unreadable | Underlying `OSError` propagates and aborts the run before any report is written |
-| Past history xlsx file is corrupt or locked | File is skipped with a printed warning; run continues |
-| Past history xlsx has no `Repository Summary` sheet | File is skipped; run continues |
-| AWS credentials missing/invalid | boto3 raises; run aborts with traceback before any report is written |
+| Past history xlsx is corrupt, truncated, or locked | Skipped; recorded as issue `history-unreadable`. Nothing in the package prints — a frozen windowed app has no stdout |
+| Past history xlsx is marked `Trustworthy for history: No` (or its marker is blank or unparseable) | Skipped; recorded as issue `history-untrusted`. A blank/malformed marker is treated as untrusted, not assumed safe |
+| Past history xlsx opens cleanly but contributes no entries (e.g. a prior run that legitimately found nothing, or has no `Repository Summary` sheet) | Skipped; **no issue recorded**. A clean, empty history report is not evidence that the current run is partial |
+| AWS credentials missing/invalid, or an explicit but incomplete `Credentials` (GUI paste missing a field) | `make_session`/`get_account_id` raise; `runner.run` catches this and returns a fatal `RunResult` with a translated, traceback-free message. Nothing is written. CLI exits 1. An incomplete `Credentials` is rejected up front rather than silently falling back to the machine's ambient AWS identity |
+| Every report write fails (e.g. destination directory does not exist, or a file is open in another program) | `RunResult.error` is set (`ok` is `False`) since no `Run Issues` sheet exists anywhere to report through — exit 1, not 2. A run that wrote at least one report keeps the degraded exit-2 path |
 
 ## Non-goals
 

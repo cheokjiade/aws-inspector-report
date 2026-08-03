@@ -94,7 +94,7 @@ python report.py
 
 | Flag | Description | Default |
 |------|-------------|---------|
-| `--output FILE` | Output filename | `<account_id>-inspector-report-<YYMMDD-HHmm>.xlsx` |
+| `--output FILE` | Output filename. If omitted (the default name is used), a same-minute re-run gets a `-2`, `-3`, ... suffix instead of overwriting the previous run's files. An explicit `--output` always overwrites on every run. | `<account_id>-inspector-report-<YYMMDD-HHmm>.xlsx` |
 | `--severity LEVEL` | Filter by severity (repeatable): CRITICAL, HIGH, MEDIUM, LOW, INFORMATIONAL | all severities |
 | `--repo NAME` | Filter by ECR repo name (repeatable) | all repos |
 | `--status STATUS` | Finding status filter (repeatable): ACTIVE, SUPPRESSED, CLOSED | `ACTIVE` |
@@ -160,7 +160,7 @@ CVE-2024-9999
 
 ## Output
 
-A single run produces up to three Excel workbooks:
+A single run produces up to three Excel workbooks. All of them are written at the end of the run, after every AWS call has finished — a run killed partway through leaves either the previous run's files untouched or nothing at all, never a partially-populated report.
 
 ### 1. Main report (`*-inspector-report-*.xlsx`)
 
