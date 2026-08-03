@@ -1,13 +1,16 @@
 import os
 from datetime import datetime, timezone, timedelta
 import pytest
-from report import parse_report_filename, find_history_reports
-from report import (
+from inspector_report.history import (
+    find_history_reports,
     read_history_from_report,
     load_history,
     apply_history,
+)
+from inspector_report.naming import parse_report_filename
+from inspector_report.excel import write_report
+from inspector_report.processing import (
     age_bucket,
-    write_report,
     build_severity_summary,
     build_repo_summary,
     build_repo_findings,
@@ -18,13 +21,20 @@ NOW = datetime(2026, 4, 14, 15, 0, tzinfo=timezone.utc)
 
 
 def test_parse_report_filename_valid():
-    result = parse_report_filename("111222333444-inspector-report-260309-1430-latest.xlsx")
-    assert result == ("111222333444", datetime(2026, 3, 9, 14, 30, tzinfo=timezone.utc))
+    # naming.parse_report_filename returns a local-aware datetime (see its docstring:
+    # filenames are written in local time by default_basename), so this asserts the
+    # wall-clock fields and tz-awareness rather than a hardcoded UTC instant - the
+    # latter would only hold on a machine whose local zone happens to be UTC.
+    account, ts = parse_report_filename("111222333444-inspector-report-260309-1430-latest.xlsx")
+    assert account == "111222333444"
+    assert (ts.year, ts.month, ts.day, ts.hour, ts.minute) == (2026, 3, 9, 14, 30)
+    assert ts.tzinfo is not None
 
 
 def test_parse_report_filename_with_dir_prefix():
-    result = parse_report_filename("/tmp/out/555-inspector-report-251201-0900-latest.xlsx")
-    assert result == ("555", datetime(2025, 12, 1, 9, 0, tzinfo=timezone.utc))
+    account, ts = parse_report_filename("/tmp/out/555-inspector-report-251201-0900-latest.xlsx")
+    assert account == "555"
+    assert (ts.year, ts.month, ts.day, ts.hour, ts.minute) == (2025, 12, 1, 9, 0)
 
 
 def test_parse_report_filename_non_latest_returns_none():
@@ -75,9 +85,13 @@ def test_parse_report_filename_invalid_date_in_valid_pattern():
 
 
 def test_find_history_reports_includes_report_at_exact_cutoff(tmp_path):
-    # Report timestamped exactly at (now - max_age_days) should be included (cutoff is strict <)
+    # Report timestamped exactly at (now - max_age_days) should be included (cutoff is strict <).
+    # parse_report_filename now reads the filename digits as local time (matching
+    # default_basename, which writes local time), so the fixture must encode the local
+    # wall-clock representation of the target instant rather than its raw UTC fields -
+    # otherwise this test's own outcome would depend on the machine's UTC offset.
     exact_cutoff = NOW - timedelta(days=60)
-    fname = f"111-inspector-report-{exact_cutoff.strftime('%y%m%d-%H%M')}-latest.xlsx"
+    fname = f"111-inspector-report-{exact_cutoff.astimezone().strftime('%y%m%d-%H%M')}-latest.xlsx"
     (tmp_path / fname).write_bytes(b"")
     result = find_history_reports(str(tmp_path), "111", max_age_days=60, now=NOW)
     assert len(result) == 1
@@ -87,7 +101,7 @@ def test_find_history_reports_includes_report_at_exact_cutoff(tmp_path):
 def test_find_history_reports_excludes_report_just_before_cutoff(tmp_path):
     # One minute older than the cutoff — must be excluded
     just_before = NOW - timedelta(days=60, minutes=1)
-    fname = f"111-inspector-report-{just_before.strftime('%y%m%d-%H%M')}-latest.xlsx"
+    fname = f"111-inspector-report-{just_before.astimezone().strftime('%y%m%d-%H%M')}-latest.xlsx"
     (tmp_path / fname).write_bytes(b"")
     result = find_history_reports(str(tmp_path), "111", max_age_days=60, now=NOW)
     assert result == []
@@ -246,3 +260,91 @@ def test_apply_history_no_match_leaves_finding_unchanged():
     matched = apply_history(findings, history, now=now)
     assert matched == 0
     assert findings[0]["first_observed"] == current_date
+
+
+from inspector_report.issues import Issue
+
+
+def test_zero_row_repo_does_not_steal_a_truncated_sheet_name(tmp_path):
+    """A clean repo appears in the summary with no sheet of its own.
+
+    If the reader allocates a name for it, the colliding repo that *does* have findings
+    is read from the wrong sheet and its history is lost.
+    """
+    clean_repo = "a" * 32 + "-clean"     # zero findings, summary row only
+    busy_repo = "a" * 32 + "-busy"       # has findings, same 31-char truncation
+    date = datetime(2025, 7, 1, tzinfo=timezone.utc)
+    findings = [_finding(busy_repo, "Title B", date)]
+
+    path = str(tmp_path / "111-inspector-report-250701-1000-latest.xlsx")
+    write_report(
+        path,
+        build_severity_summary(findings),
+        build_repo_summary(findings, repos=[clean_repo, busy_repo]),
+        build_repo_findings(findings),
+    )
+
+    history = read_history_from_report(path)
+    assert history[(busy_repo, "Title B")] == date
+    assert not any(key[0] == clean_repo for key in history)
+
+
+def test_report_marked_untrustworthy_is_skipped(tmp_path):
+    date = datetime(2025, 7, 1, tzinfo=timezone.utc)
+    findings = [_finding("app-a", "Title A", date)]
+    path = str(tmp_path / "111-inspector-report-250701-1000-latest.xlsx")
+    write_report(
+        path,
+        build_severity_summary(findings),
+        build_repo_summary(findings),
+        build_repo_findings(findings),
+        issues=[Issue("ecr", "app-b", "describe-failed", "boom", "Repo omitted", history_safe=False)],
+    )
+
+    assert read_history_from_report(path) == {}
+
+
+def test_load_history_reports_skipped_file_as_issue(tmp_path):
+    date = datetime(2025, 7, 1, tzinfo=timezone.utc)
+    findings = [_finding("app-a", "Title A", date)]
+    path = str(tmp_path / "111-inspector-report-250701-1000-latest.xlsx")
+    write_report(
+        path,
+        build_severity_summary(findings),
+        build_repo_summary(findings),
+        build_repo_findings(findings),
+        issues=[Issue("ecr", "app-b", "describe-failed", "boom", "Repo omitted", history_safe=False)],
+    )
+
+    seen = []
+    result = load_history(str(tmp_path), "111", 3650, now=datetime(2025, 7, 2, tzinfo=timezone.utc), on_issue=seen.append)
+    assert result == {}
+    assert len(seen) == 1
+    assert seen[0].phase == "history"
+    assert seen[0].history_safe is True
+
+
+def test_read_history_from_report_round_trips_namespaced_repo_name(tmp_path):
+    """Proves the reader now matches write_report's sanitised sheet name.
+
+    write_report derives sheet names via naming.derive_sheet_name, which replaces
+    characters Excel rejects (e.g. "/") before truncating. Before this task,
+    read_history_from_report reproduced the truncation but not the sanitising, so it
+    looked up the sheet under the raw repo name ("team/payments-api") while the sheet
+    was actually written as "team-payments-api" - a silent miss on every namespaced
+    ECR repository.
+    """
+    repo = "team/payments-api"
+    date = datetime(2025, 7, 1, tzinfo=timezone.utc)
+    findings = [_finding(repo, "CVE-2024-9999 - libfoo", date)]
+
+    path = str(tmp_path / "111-inspector-report-250701-1000-latest.xlsx")
+    write_report(
+        path,
+        build_severity_summary(findings),
+        build_repo_summary(findings),
+        build_repo_findings(findings),
+    )
+
+    history = read_history_from_report(path)
+    assert history[(repo, "CVE-2024-9999 - libfoo")] == date

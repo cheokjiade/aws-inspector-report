@@ -3,16 +3,17 @@
 
 import argparse
 import os
-import re
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 import boto3
 import openpyxl
 from openpyxl.styles import Font
 
 from inspector_report.excel import write_ecr_cleanup_report, write_report
+from inspector_report.history import apply_history, find_history_reports, load_history, read_history_from_report
 from inspector_report.ignore import build_ignore_map, parse_ignore_file, partition_by_ignore
+from inspector_report.naming import parse_report_filename
 from inspector_report.processing import (
     AGE_BUCKETS,
     SEVERITY_ORDER,
@@ -26,198 +27,6 @@ from inspector_report.processing import (
     latest_digests_from_images,
     normalize_findings,
 )
-
-
-_LATEST_REPORT_RE = re.compile(
-    r"^(?P<account>\d+)-inspector-report-(?P<date>\d{6})-(?P<time>\d{4})-latest\.xlsx$"
-)
-
-
-def parse_report_filename(path):
-    """Parse a latest-report filename into (account_id, timestamp_utc).
-
-    Returns None if the filename does not match the pattern.
-    """
-    basename = os.path.basename(path)
-    m = _LATEST_REPORT_RE.match(basename)
-    if not m:
-        return None
-    try:
-        ts = datetime.strptime(m.group("date") + m.group("time"), "%y%m%d%H%M")
-        ts = ts.replace(tzinfo=timezone.utc)
-    except ValueError:
-        return None
-    return (m.group("account"), ts)
-
-
-def find_history_reports(search_dir, account_id, max_age_days, now=None):
-    """Return sorted list of -latest.xlsx report paths matching account_id within max_age_days."""
-    if not os.path.isdir(search_dir):
-        return []
-    if now is None:
-        now = datetime.now(timezone.utc)
-    cutoff = now - timedelta(days=max_age_days)
-    results = []
-    for name in os.listdir(search_dir):
-        parsed = parse_report_filename(name)
-        if parsed is None:
-            continue
-        acct, ts = parsed
-        if acct != account_id:
-            continue
-        if ts < cutoff:
-            continue
-        results.append(os.path.join(search_dir, name))
-    results.sort()
-    return results
-
-
-def _derive_sheet_name_for_repo(repo, used_names):
-    """Replicate the sheet-name truncation/collision logic from write_report."""
-    base = repo[:31]
-    sheet_name = base
-    counter = 2
-    while sheet_name in used_names:
-        suffix = f"_{counter}"
-        sheet_name = base[:31 - len(suffix)] + suffix
-        counter += 1
-    return sheet_name
-
-
-def _repos_in_order_from_summary(workbook):
-    """Read full repo names from the Repository Summary sheet in written order."""
-    if "Repository Summary" not in workbook.sheetnames:
-        return []
-    ws = workbook["Repository Summary"]
-    repos = []
-    for row in range(2, ws.max_row + 1):
-        name = ws.cell(row, 1).value
-        if name is None or name == "Total":
-            continue
-        repos.append(str(name))
-    return repos
-
-
-def _parse_history_date(value):
-    """Parse a date cell from a past report. Returns UTC datetime or None."""
-    if isinstance(value, datetime):
-        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
-    if isinstance(value, str):
-        try:
-            return datetime.strptime(value, "%Y-%m-%d").replace(tzinfo=timezone.utc)
-        except ValueError:
-            return None
-    return None
-
-
-def read_history_from_report(path):
-    """Read {(repo, title): first_discovered_utc} from a past latest-report xlsx.
-
-    Uses the Repository Summary sheet to learn full repo names, then reproduces
-    write_report's sheet-name truncation to locate each per-repo sheet. Column
-    indices are looked up by header name (resilient to new columns). Returns an
-    empty dict on any error (missing file, unreadable, unexpected format).
-    """
-    try:
-        wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
-    except Exception:
-        return {}
-
-    result = {}
-    try:
-        repos = _repos_in_order_from_summary(wb)
-        used_sheet_names = set()
-        # Reproduce write_report's collision assignment: repos must be iterated
-        # in the same order write_report used (sorted alphabetically). The sheet
-        # is written in that order, so reading Repository Summary row-by-row
-        # recovers the same sequence. Do not change this ordering without
-        # updating write_report in lockstep, or truncated sheet names will
-        # silently mismatch.
-        for repo in repos:
-            sheet_name = _derive_sheet_name_for_repo(repo, used_sheet_names)
-            used_sheet_names.add(sheet_name)
-            if sheet_name not in wb.sheetnames:
-                continue
-            ws = wb[sheet_name]
-            headers = {ws.cell(1, c).value: c for c in range(1, ws.max_column + 1)}
-            title_col = headers.get("Title")
-            date_col = headers.get("First Discovered")
-            if not title_col or not date_col:
-                continue
-            for row in range(2, ws.max_row + 1):
-                title = ws.cell(row, title_col).value
-                date_raw = ws.cell(row, date_col).value
-                if not title or not date_raw:
-                    continue
-                parsed_date = _parse_history_date(date_raw)
-                if parsed_date is None:
-                    continue
-                key = (repo, str(title))
-                if key not in result or parsed_date < result[key]:
-                    result[key] = parsed_date
-
-        if "Ignored Findings" in wb.sheetnames:
-            ws = wb["Ignored Findings"]
-            ig_headers = {ws.cell(1, c).value: c for c in range(1, ws.max_column + 1)}
-            repo_col = ig_headers.get("Repository")
-            title_col = ig_headers.get("Title")
-            date_col = ig_headers.get("First Discovered")
-            if repo_col and title_col and date_col:
-                for row in range(2, ws.max_row + 1):
-                    repo = ws.cell(row, repo_col).value
-                    title = ws.cell(row, title_col).value
-                    date_raw = ws.cell(row, date_col).value
-                    if not repo or not title or not date_raw:
-                        continue
-                    parsed_date = _parse_history_date(date_raw)
-                    if parsed_date is None:
-                        continue
-                    key = (str(repo), str(title))
-                    if key not in result or parsed_date < result[key]:
-                        result[key] = parsed_date
-    finally:
-        wb.close()
-    return result
-
-
-def load_history(search_dir, account_id, max_age_days, now=None):
-    """Merge historical first-discovered dates across all qualifying past reports.
-
-    For the same (repo, title) present in multiple past reports, the earliest
-    date wins. Failures reading any single report are logged and skipped.
-    """
-    merged = {}
-    paths = find_history_reports(search_dir, account_id, max_age_days, now=now)
-    for path in paths:
-        try:
-            per_report = read_history_from_report(path)
-        except Exception as e:
-            print(f"Warning: failed to read history from {path}: {e}")
-            continue
-        for key, date in per_report.items():
-            if key not in merged or date < merged[key]:
-                merged[key] = date
-    return merged
-
-
-def apply_history(findings, history, now=None):
-    """Override first_observed with earlier historical date when available.
-
-    Mutates findings in place; recomputes age_days and age_bucket when a date
-    is replaced. Returns the count of findings updated.
-    """
-    if now is None:
-        now = datetime.now(timezone.utc)
-    updated = 0
-    for f in findings:
-        key = (f["repo"], f["title"])
-        hist_date = history.get(key)
-        if hist_date is not None and hist_date < f["first_observed"]:
-            f["first_observed"] = hist_date
-            f["age_days"] = (now - hist_date).days
-            f["age_bucket"] = age_bucket(f["age_days"])
-            updated += 1
-    return updated
 
 
 def parse_args(argv=None):
