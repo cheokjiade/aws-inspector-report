@@ -105,6 +105,17 @@ python report.py
 | `--skip-latest` | Skip generating the latest-image-only report | |
 | `--skip-cleanup` | Skip generating the ECR image cleanup report | |
 
+### Exit codes
+
+| Code | Meaning |
+|------|---------|
+| 0 | Completed with no issues |
+| 2 | Reports were written, but some data was missing — see the **Run Issues** sheet |
+| 1 | The run failed before any report could be written |
+
+Exit code 2 is new: runs that previously reported success while silently producing a
+partial report are now visible to schedulers.
+
 ### Examples
 
 ```bash

@@ -1,5 +1,5 @@
 import pytest
-from report import parse_args
+from inspector_report.cli import parse_args
 
 
 def test_defaults():
@@ -37,18 +37,15 @@ def test_region_flag():
 
 
 def test_history_days_default_is_60():
-    from report import parse_args
     args = parse_args([])
     assert args.history_days == 60
 
 
 def test_history_days_accepts_zero():
-    from report import parse_args
     args = parse_args(["--history-days", "0"])
     assert args.history_days == 0
 
 
 def test_history_days_custom_value():
-    from report import parse_args
     args = parse_args(["--history-days", "90"])
     assert args.history_days == 90

@@ -116,6 +116,17 @@ aws ecr batch-delete-image --repository-name {repo} --image-ids imageDigest={dig
 ```
 The `--region` flag is omitted entirely when no region is configured.
 
+### Run Issues sheet
+
+Present in every workbook a run writes when that run recorded at least one issue.
+
+- Cell A1: `PARTIAL REPORT - N issue(s); see below`
+- Cell A2: `Trustworthy for history: Yes|No`
+- Row 4 headers: S/N, Time (UTC), Phase, Scope, Message, Effect on this report
+
+A `-latest.xlsx` report marked `Trustworthy for history: No` is skipped by history
+lookup, because missing ECR data changes which findings the report lists.
+
 ## Behavior Rules
 
 ### Severity ordering
@@ -156,9 +167,9 @@ The write order and collision-resolution algorithm must remain synchronized betw
 
 | Condition | Behavior |
 |---|---|
-| `sts:GetCallerIdentity` fails | Account ID resolves to `"unknown"`; run continues |
-| `ecr:DescribeRepositories` fails | Repository set falls back to repos derived from current findings; clean repos may be invisible but the run continues |
-| `ecr:DescribeImages` fails for a specific repo | That repo's cleanup data is empty; other repos unaffected |
+| `sts:GetCallerIdentity` fails | CLI: account ID resolves to `"unknown"`, run continues with an issue recorded. Programmatic callers that disallow this abort before writing anything |
+| `ecr:DescribeRepositories` fails | Repository set falls back to repos derived from current findings; an issue is recorded. History remains trustworthy — only zero-finding repos are dropped, so no finding reaching `-latest.xlsx` is affected |
+| `ecr:DescribeImages` fails for a specific repo | That repo's cleanup data is empty, an issue names the repo, and the report is marked untrustworthy for history. A credential failure stops the sweep instead of repeating for every remaining repo |
 | `--ignore-file` path does not exist or is unreadable | Underlying `OSError` propagates and aborts the run before any report is written |
 | Past history xlsx file is corrupt or locked | File is skipped with a printed warning; run continues |
 | Past history xlsx has no `Repository Summary` sheet | File is skipped; run continues |

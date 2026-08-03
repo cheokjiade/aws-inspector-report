@@ -11,11 +11,11 @@ from inspector_report.ignore import (
     partition_by_ignore,
 )
 from inspector_report.excel import write_report
-from report import (
+from inspector_report.history import read_history_from_report
+from inspector_report.processing import (
     build_severity_summary,
     build_repo_summary,
     build_repo_findings,
-    read_history_from_report,
 )
 
 

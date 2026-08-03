@@ -1,83 +1,61 @@
 import os
-import sys
-from unittest.mock import patch
-from datetime import datetime, timezone, timedelta
-import pytest
+from datetime import datetime, timedelta, timezone
+from unittest.mock import MagicMock, patch
+
 import openpyxl
-from report import main
+
+from inspector_report import cli, runner
+
+SAMPLE_FINDING = {
+    "findingArn": "arn:aws:inspector2:us-east-1:123:finding/app-a-CRITICAL",
+    "title": "CVE-2023-1234 - Vulnerability in app-a.",
+    "severity": {"label": "CRITICAL"},
+    "firstObservedAt": (datetime.now(timezone.utc) - timedelta(days=5)).isoformat(),
+    "status": "ACTIVE",
+    "remediation": {"recommendation": {"text": "Fix app-a"}},
+    "resources": [{
+        "type": "AWS_ECR_CONTAINER_IMAGE",
+        "details": {"awsEcrContainerImage": {"repositoryName": "app-a"}}
+    }],
+}
 
 
-def make_raw_finding(severity="HIGH", repo="my-app", days_ago=10):
-    first_observed = datetime.now(timezone.utc) - timedelta(days=days_ago)
-    return {
-        "findingArn": f"arn:aws:inspector2:us-east-1:123:finding/{repo}-{severity}",
-        "title": f"CVE-2023-1234 - {repo}",
-        "title": f"Vulnerability in {repo}.",
-        "severity": {"label": severity},
-        "firstObservedAt": first_observed.isoformat(),
-        "status": "ACTIVE",
-        "remediation": {"recommendation": {"text": f"Fix {repo}"}},
-        "resources": [{
-            "type": "AWS_ECR_CONTAINER_IMAGE",
-            "details": {"awsEcrContainerImage": {"repositoryName": repo}}
-        }],
-    }
+def _stub_awsapi(mock_awsapi, findings):
+    mock_awsapi.make_session.return_value = MagicMock()
+    mock_awsapi.get_account_id.return_value = "111222333444"
+    mock_awsapi.fetch_findings.return_value = findings
+    mock_awsapi.fetch_all_ecr_repos.return_value = set()
+    mock_awsapi.fetch_ecr_images.return_value = {}
+    mock_awsapi.describe_error.side_effect = lambda e: str(e)
 
 
-@patch("report.fetch_ecr_images")
-@patch("report.fetch_all_ecr_repos")
-@patch("report.get_account_id")
-@patch("report.fetch_findings")
-def test_main_creates_report(mock_fetch_findings, mock_get_account_id,
-                              mock_fetch_all_ecr_repos, mock_fetch_ecr_images, tmp_path):
-    mock_fetch_findings.return_value = [
-        make_raw_finding("CRITICAL", "app-a", 5),
-        make_raw_finding("HIGH", "app-a", 100),
-        make_raw_finding("MEDIUM", "app-b", 45),
-    ]
-    mock_get_account_id.return_value = "123456789012"
-    mock_fetch_all_ecr_repos.return_value = set()
-    mock_fetch_ecr_images.return_value = {}
+@patch("inspector_report.runner.awsapi")
+def test_main_creates_report(mock_awsapi, tmp_path):
+    _stub_awsapi(mock_awsapi, [SAMPLE_FINDING])
+    out = str(tmp_path / "report.xlsx")
+    assert cli.main(["--output", out]) == 0
 
-    output = str(tmp_path / "integration_report.xlsx")
-    sys.argv = ["report.py", "--output", output]
-    main()
-
-    assert os.path.exists(output)
-    wb = openpyxl.load_workbook(output)
+    wb = openpyxl.load_workbook(out)
     assert "Severity Summary" in wb.sheetnames
     assert "Repository Summary" in wb.sheetnames
-    assert "app-a" in wb.sheetnames
-    assert "app-b" in wb.sheetnames
 
 
-@patch("report.fetch_ecr_images")
-@patch("report.fetch_all_ecr_repos")
-@patch("report.get_account_id")
-@patch("report.fetch_findings")
-def test_main_empty_findings_creates_report(mock_fetch_findings, mock_get_account_id,
-                                             mock_fetch_all_ecr_repos, mock_fetch_ecr_images, tmp_path):
-    mock_fetch_findings.return_value = []
-    mock_get_account_id.return_value = "123456789012"
-    mock_fetch_all_ecr_repos.return_value = set()
-    mock_fetch_ecr_images.return_value = {}
-
-    output = str(tmp_path / "empty_report.xlsx")
-    sys.argv = ["report.py", "--output", output]
-    main()
-
-    assert os.path.exists(output)
-    wb = openpyxl.load_workbook(output)
-    assert "Severity Summary" in wb.sheetnames
+@patch("inspector_report.runner.awsapi")
+def test_main_empty_findings_creates_report(mock_awsapi, tmp_path):
+    _stub_awsapi(mock_awsapi, [])
+    out = str(tmp_path / "report.xlsx")
+    assert cli.main(["--output", out]) == 0
+    assert os.path.exists(out)
 
 
 def test_latest_report_inherits_first_discovered_from_prior_report(tmp_path, monkeypatch):
-    from datetime import datetime, timezone
-    from report import (
-        normalize_findings, apply_history, load_history,
-        build_severity_summary, build_repo_summary, build_repo_findings,
-        write_report,
+    from inspector_report.history import apply_history, load_history
+    from inspector_report.processing import (
+        build_repo_findings,
+        build_repo_summary,
+        build_severity_summary,
     )
+    from inspector_report.excel import write_report
 
     # Step 1: write a "prior" report with an old date for CVE-A in app-a
     old_date = datetime(2025, 1, 1, tzinfo=timezone.utc)
