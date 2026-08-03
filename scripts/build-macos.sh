@@ -4,6 +4,14 @@
 # PyInstaller cannot cross-compile, and this GitLab instance has no macOS
 # runner, so the Mac artifact is built here and attached to the release by
 # scripts/publish-macos.sh.
+#
+# `rm -rf dist` below means dist/ only ever holds the artifact from the most
+# recent run of this script - publish-macos.sh's `dist/InspectorReport-*-
+# macos-*.zip` glob (which is how it supports uploading either an x86_64 or
+# an arm64 build) will only ever see one arch at a time, from whichever
+# machine ran this script last. Building on both an Intel and an Apple
+# Silicon Mac means running build.sh then publish.sh once per machine, not
+# back-to-back on the same dist/.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."

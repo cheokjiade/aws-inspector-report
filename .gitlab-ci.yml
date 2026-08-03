@@ -48,6 +48,29 @@ test:linux:
       junit: report.xml
     expire_in: 30 days
 
+check:invariants:
+  # Enforces AGENTS.md invariants 2 and 3 (only awsapi.py imports boto3; only
+  # cli.py calls print()) so a violation fails the pipeline instead of silently
+  # drifting - a stray print() can crash a thread with no stdout in the frozen
+  # GUI build, and a stray boto3 import risks one environment resolving another
+  # account's ambient identity. grep's exit code (1 = no match) is the pass case
+  # here, so each check is inverted explicitly rather than relying on set -e.
+  stage: test
+  tags: [docker]
+  image: python:3.11
+  script:
+    - |
+      fail=0
+      if grep -rn "print(" inspector_report/ --include="*.py" | grep -v "^inspector_report/cli\.py:"; then
+        echo "print() found outside inspector_report/cli.py - see AGENTS.md invariant 3." >&2
+        fail=1
+      fi
+      if grep -rln "boto3" inspector_report/ --include="*.py" | grep -v "^inspector_report/awsapi\.py$"; then
+        echo "boto3 import found outside inspector_report/awsapi.py - see AGENTS.md invariant 2." >&2
+        fail=1
+      fi
+      exit $fail
+
 check:version:
   stage: test
   tags: [docker]
@@ -75,10 +98,34 @@ build:windows:
     - .buildvenv\Scripts\pip.exe install -r requirements.txt -r requirements-build.txt
     - .buildvenv\Scripts\pyinstaller.exe --clean --noconfirm packaging\inspector-report.spec
     # A bundle missing its Tcl/Tk runtime builds cleanly and fails only when a
-    # user double-clicks it. Catch that here.
-    - dist\InspectorReport.exe --selftest
+    # user double-clicks it. Catch that here. dist\InspectorReport.exe is a
+    # console=False (GUI-subsystem) binary, so PowerShell does not wait for it
+    # when invoked directly - it would return in milliseconds with no
+    # $LASTEXITCODE set and $? true, and this job would pass no matter what
+    # --selftest actually returned. Start-Process -Wait -PassThru blocks for
+    # the child process and hands back its real exit code.
+    - |
+      $p = Start-Process -FilePath dist\InspectorReport.exe -ArgumentList '--selftest' -Wait -PassThru -NoNewWindow
+      if ($p.ExitCode -ne 0) {
+        Write-Error "selftest failed with exit code $($p.ExitCode)"
+        # selftest() writes the same diagnostic to this file (in addition to
+        # stderr) specifically because a GUI-subsystem process has no console
+        # for that stderr write to land in - see inspector_report/gui/__main__.py.
+        $logPath = "dist\selftest-failure.log"
+        if (Test-Path $logPath) {
+          Write-Host "----- $logPath -----"
+          Get-Content $logPath | Write-Host
+        } else {
+          Write-Host "$logPath was not written."
+        }
+        exit $p.ExitCode
+      }
     - $version = .buildvenv\Scripts\python.exe -c "import inspector_report; print(inspector_report.__version__)"
     - New-Item -ItemType Directory -Force artifacts | Out-Null
+    # windows-x64 is hardcoded (unlike the macOS artifact, which derives ARCH
+    # from `platform.machine()`) because this pipeline only ever runs
+    # build:windows on the "windows" runner tag, which docs/RUNNERS.md defines
+    # as x64-only; there is no arm64 Windows runner to derive an arch from.
     - Copy-Item dist\InspectorReport.exe "artifacts\InspectorReport-$version-windows-x64.exe"
   artifacts:
     paths:
@@ -140,6 +187,11 @@ publish:windows:
     - VERSION=${CI_COMMIT_TAG#v}
     - BASE="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/inspector-report/${VERSION}"
     - |
+      # Without set -e, a curl failure partway through the loop (e.g. the exe
+      # upload) does not stop the loop, and the job's exit status is only the
+      # last command's - a later file uploading fine would still turn this
+      # job green. publish-macos.sh:10 already sets this for the same reason.
+      set -e
       for file in artifacts/*; do
         name=$(basename "$file")
         echo "uploading $name"
@@ -156,36 +208,75 @@ release:
   rules:
     - if: $CI_COMMIT_TAG
   script:
-    # release-cli's image has no curl; the existence check and the fallback
-    # link-attachment branch below both need it.
+    # release-cli's Alpine image ships busybox wget but not curl; wget covers
+    # the GET status-check and the POST link-attach below. It does not cover
+    # the DELETE call in the retry branch, though: busybox wget (checked
+    # against this exact image) has no --method flag and can only do GET or
+    # POST, so curl is kept for that one call. Installed as the very first
+    # step, before anything else in this job touches the network, so a
+    # restricted network here fails fast rather than after this job has
+    # already partially edited the release.
     - apk add --no-cache curl
     - VERSION=${CI_COMMIT_TAG#v}
     - BASE="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/inspector-report/${VERSION}"
+    - LINKS="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/releases/${CI_COMMIT_TAG}/assets/links"
     # The exe name below must match what build:windows produces
     # (InspectorReport-$version-windows-x64.exe). That's safe to assume
     # because check:version already failed the pipeline earlier if
     # $CI_COMMIT_TAG and inspector_report.__version__ disagree.
     - |
+      # Without set -e, a failure partway through the retry loop below (e.g.
+      # the DELETE succeeding but the following POST failing) would not stop
+      # the loop, and this job would go green having half-attached a link.
+      set -e
+
       # The macOS artifact is published from a developer's Mac and may create
-      # this release first. release-cli create returns 409 in that case, so
-      # add the links to the existing release instead of failing the pipeline.
-      status=$(curl --silent --output /dev/null --write-out "%{http_code}" \
-        --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
-        "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/releases/${CI_COMMIT_TAG}")
-      if [ "$status" = "404" ]; then
-        release-cli create \
-          --tag-name "$CI_COMMIT_TAG" \
-          --name "Inspector Report $CI_COMMIT_TAG" \
-          --description "Windows build attached below. macOS is built locally and attached with scripts/publish-macos.sh; if no macOS asset is listed, it has not been published yet." \
-          --assets-link "{\"name\":\"InspectorReport-${VERSION}-windows-x64.exe\",\"url\":\"${BASE}/InspectorReport-${VERSION}-windows-x64.exe\",\"link_type\":\"package\"}" \
-          --assets-link "{\"name\":\"SHA256SUMS.txt\",\"url\":\"${BASE}/SHA256SUMS.txt\",\"link_type\":\"other\"}"
-      else
-        echo "Release $CI_COMMIT_TAG already exists (HTTP $status); adding Windows asset links."
-        for entry in "InspectorReport-${VERSION}-windows-x64.exe:package" "SHA256SUMS.txt:other"; do
-          name=${entry%:*}; type=${entry#*:}
-          curl --fail --silent --show-error --request POST \
-            --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
-            --data "name=${name}" --data "url=${BASE}/${name}" --data "link_type=${type}" \
-            "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/releases/${CI_COMMIT_TAG}/assets/links"
-        done
-      fi
+      # this release first, or this job may itself be retried after already
+      # creating it. Check the status explicitly instead of assuming
+      # non-404 means "exists": a 401/403/500 means the check itself failed,
+      # not that the release is there, and POSTing into a release that was
+      # never created dies with a misleading trail pointing away from the
+      # real problem (token scope, or the API itself).
+      status_output=$(wget -q -S -O /dev/null --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
+        "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/releases/${CI_COMMIT_TAG}" 2>&1) || true
+      status=$(printf '%s\n' "$status_output" | awk '/^ *HTTP\// {print $2; exit}')
+
+      case "$status" in
+        404)
+          release-cli create \
+            --tag-name "$CI_COMMIT_TAG" \
+            --name "Inspector Report $CI_COMMIT_TAG" \
+            --description "Windows build attached below. macOS is built locally and attached with scripts/publish-macos.sh; if no macOS asset is listed, it has not been published yet." \
+            --assets-link "{\"name\":\"InspectorReport-${VERSION}-windows-x64.exe\",\"url\":\"${BASE}/InspectorReport-${VERSION}-windows-x64.exe\",\"link_type\":\"package\"}" \
+            --assets-link "{\"name\":\"SHA256SUMS.txt\",\"url\":\"${BASE}/SHA256SUMS.txt\",\"link_type\":\"other\"}"
+          ;;
+        200)
+          echo "Release $CI_COMMIT_TAG already exists; adding Windows asset links."
+          for entry in "InspectorReport-${VERSION}-windows-x64.exe:package" "SHA256SUMS.txt:other"; do
+            name=${entry%:*}; type=${entry#*:}
+            # GitLab requires link names and URLs to be unique within a
+            # release, so re-running this job (e.g. after a transient
+            # failure) without deleting the old link first would 409/400 and
+            # never self-heal. Mirrors scripts/publish-macos.sh's upload().
+            existing=$(wget -q -O - --header "JOB-TOKEN: ${CI_JOB_TOKEN}" "$LINKS" \
+              | tr -d '\n' | sed 's/},{/}\n{/g' \
+              | grep "\"name\":\"${name}\"" \
+              | sed -n 's/.*"id":\([0-9]*\).*/\1/p' | head -1)
+            if [ -n "$existing" ]; then
+              curl --silent --show-error --fail --request DELETE \
+                --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
+                "${LINKS}/${existing}" > /dev/null
+            fi
+            wget -q -O - --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
+              --post-data "name=${name}&url=${BASE}/${name}&link_type=${type}" \
+              "$LINKS" > /dev/null
+          done
+          ;;
+        *)
+          echo "Could not check release $CI_COMMIT_TAG: HTTP ${status:-<no response>}." >&2
+          echo "If this is 401 or 403, CI_JOB_TOKEN likely lacks the needed access;" >&2
+          echo "if it's a 5xx, the GitLab API itself may be down. Nothing was created" >&2
+          echo "or modified - re-run the job once the underlying problem is fixed." >&2
+          exit 1
+          ;;
+      esac

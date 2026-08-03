@@ -18,7 +18,11 @@ if [[ -z "$TAG" ]]; then
 fi
 
 : "${GITLAB_TOKEN:?Set GITLAB_TOKEN to a personal access token with the api scope}"
-GITLAB_HOST="${GITLAB_HOST:-https://gitlab.com}"
+# No default: this design is self-hosted everywhere else it's configured
+# (see docs/RUNNERS.md), so silently defaulting to gitlab.com would send a
+# self-hosted PAT to the wrong host and fail with an opaque curl: (22).
+GITLAB_HOST="${GITLAB_HOST:?Set GITLAB_HOST to the GitLab instance for this project, e.g. https://gitlab.example.com}"
+echo "Using GitLab host: $GITLAB_HOST"
 PROJECT_PATH="${GITLAB_PROJECT:?Set GITLAB_PROJECT to the project path, e.g. team/aws-inspector-report}"
 PROJECT=$(python3 -c "import urllib.parse,os;print(urllib.parse.quote(os.environ['GITLAB_PROJECT'],safe=''))")
 
@@ -27,6 +31,16 @@ if [[ "$TAG" != "v$VERSION" ]]; then
     # A locally-built artifact bypasses CI's check:version job entirely, so the
     # same guard has to be repeated here.
     echo "Tag $TAG does not match inspector_report.__version__ ($VERSION)." >&2
+    exit 1
+fi
+
+# The release-creation POST below omits `ref`, which GitLab requires when the
+# tag doesn't exist yet - passing `ref` instead would create the tag as an
+# unwanted side effect of publishing. Check first and fail with a clear
+# instruction rather than either of those.
+if ! git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
+    echo "Tag $TAG was not found on origin (or origin could not be reached)." >&2
+    echo "Push the tag first: git push origin $TAG" >&2
     exit 1
 fi
 

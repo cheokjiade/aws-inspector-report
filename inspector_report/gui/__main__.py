@@ -62,6 +62,42 @@ def install_stream_shim():
         sys.stderr = _NullStream()
 
 
+def _write_failure_log(message):
+    """Best-effort duplicate of a selftest failure onto disk, beside the exe.
+
+    install_stream_shim() runs before selftest() in main() (see below), so in
+    a frozen build sys.stderr may be the null-stream shim - the write() below
+    still "succeeds" but nothing is ever seen. Worse, a GUI-subsystem binary
+    invoked in a way that doesn't wait for it (see .gitlab-ci.yml's
+    build:windows job) never gives anyone a chance to read stderr at all. A
+    file beside the executable survives after the process exits, so an
+    operator - or CI, which prints this file on a non-zero exit code - can
+    see why --selftest failed. Falls back to the temp directory when the exe's
+    own directory isn't writable (e.g. an unfrozen `python gui.py --selftest`
+    run from a read-only install of Python).
+    """
+    import os
+    import tempfile
+
+    exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+    for directory in (exe_dir, tempfile.gettempdir()):
+        path = os.path.join(directory, "selftest-failure.log")
+        try:
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(message)
+            return path
+        except OSError:
+            continue
+    return None
+
+
+def _fail(message):
+    """Report a selftest failure to stderr and to selftest-failure.log."""
+    sys.stderr.write(message)
+    _write_failure_log(message)
+    return 1
+
+
 def selftest():
     """Verify this build can do the three things a user needs it to do.
 
@@ -101,8 +137,7 @@ def selftest():
             processing.build_repo_findings(findings),
         )
     except Exception as exc:
-        sys.stderr.write("selftest failed: cannot write a workbook: {}\n".format(exc))
-        return 1
+        return _fail("selftest failed: cannot write a workbook: {}\n".format(exc))
     finally:
         shutil.rmtree(directory, ignore_errors=True)
 
@@ -119,8 +154,7 @@ def selftest():
         session.client("ecr")
         session.client("sts")
     except Exception as exc:
-        sys.stderr.write("selftest failed: cannot build AWS clients: {}\n".format(exc))
-        return 1
+        return _fail("selftest failed: cannot build AWS clients: {}\n".format(exc))
 
     # 3. Tk - proves the Tcl/Tk runtime shipped with this build. A build server
     #    with no interactive desktop session cannot open a display, which says
@@ -129,8 +163,7 @@ def selftest():
     try:
         import tkinter
     except Exception as exc:
-        sys.stderr.write("selftest failed: Tk is not in this build: {}\n".format(exc))
-        return 1
+        return _fail("selftest failed: Tk is not in this build: {}\n".format(exc))
 
     try:
         root = tkinter.Tk()
