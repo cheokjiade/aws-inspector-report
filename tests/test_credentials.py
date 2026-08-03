@@ -67,7 +67,7 @@ def test_unparseable_expiration_warns_without_losing_the_credentials():
     )
     assert result.credentials.access_key == "AKIA9"
     assert result.credentials.expires_at is None
-    assert any("expiry" in w.lower() for w in result.warnings)
+    assert any("expiry" in w.lower() or "credential expiry time" in w.lower() for w in result.warnings)
 
 
 def test_unrecognised_lines_become_warnings_without_aborting():
@@ -75,7 +75,8 @@ def test_unrecognised_lines_become_warnings_without_aborting():
     result = parse_credentials_block(text)
     assert result.credentials.access_key == "AKIA6"
     assert len(result.warnings) == 1
-    assert "some noise here" in result.warnings[0]
+    assert "line 2" in result.warnings[0]
+    assert "some noise here" not in result.warnings[0]
 
 
 def test_aws_profile_gets_a_targeted_warning():
@@ -101,3 +102,31 @@ def test_repr_does_not_leak_secrets():
     assert "SUPERSECRET" not in text
     assert "TOKENVALUE" not in text
     assert "AKIA7" in text
+
+
+def test_warnings_never_echo_unparsed_line_content():
+    text = '{"AccessKeyId": "ASIAEXAMPLE", "SecretAccessKey": "SUPERSECRETVALUE", "SessionToken": "TOKENVALUE123"}\n'
+    result = parse_credentials_block(text)
+    joined = " ".join(result.warnings)
+    assert "SUPERSECRETVALUE" not in joined
+    assert "TOKENVALUE123" not in joined
+    assert result.warnings  # the line is still reported, just not quoted
+
+
+def test_expiry_warning_does_not_echo_the_value():
+    result = parse_credentials_block("export AWS_CREDENTIAL_EXPIRATION=notatime\n")
+    assert result.credentials.expires_at is None
+    assert "notatime" not in " ".join(result.warnings)
+
+
+def test_leading_bom_does_not_break_parsing():
+    result = parse_credentials_block("﻿export AWS_ACCESS_KEY_ID=AKIABOM\n")
+    assert result.credentials.access_key == "AKIABOM"
+    assert result.warnings == []
+
+
+def test_parses_ini_block_without_profile_header():
+    text = "aws_access_key_id = AKIA8\naws_secret_access_key = sec8\n"
+    result = parse_credentials_block(text)
+    assert result.credentials.access_key == "AKIA8"
+    assert result.credentials.secret_key == "sec8"

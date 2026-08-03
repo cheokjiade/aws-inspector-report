@@ -7,7 +7,8 @@ alternative is the user hand-editing four fields under time pressure.
 
 import re
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime
+from typing import Optional
 
 _KEY_ALIASES = {
     "AWS_ACCESS_KEY_ID": "access_key",
@@ -47,7 +48,7 @@ class Credentials:
     secret_key: str = field(default="", repr=False)
     session_token: str = field(default="", repr=False)
     region: str = ""
-    expires_at: datetime = None
+    expires_at: Optional[datetime] = None
 
     @property
     def is_complete(self):
@@ -85,14 +86,17 @@ def parse_credentials_block(text):
     fields = {}
     warnings = []
 
-    for line in (text or "").splitlines():
+    # Strip BOM if present
+    text_clean = (text or "").lstrip('﻿')
+
+    for lineno, line in enumerate(text_clean.splitlines(), start=1):
         stripped = line.strip()
         if not stripped or stripped.startswith("#") or _INI_HEADER_RE.match(stripped):
             continue
 
         match = _ASSIGNMENT_RE.match(stripped)
         if not match:
-            warnings.append("Ignored line: {}".format(stripped))
+            warnings.append("Ignored line {}: not in KEY=value form".format(lineno))
             continue
 
         key = match.group("key").upper()
@@ -112,7 +116,7 @@ def parse_credentials_block(text):
         if target == "expires_at":
             parsed = _parse_expiration(value)
             if parsed is None:
-                warnings.append("Could not read expiry: {}".format(value))
+                warnings.append("Could not read the credential expiry time; expiry countdown disabled.")
             else:
                 fields[target] = parsed
         else:
