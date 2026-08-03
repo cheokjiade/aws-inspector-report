@@ -99,6 +99,35 @@ def test_main_returns_1_when_the_run_failed(mock_awsapi, tmp_path, monkeypatch):
 
 
 @patch("inspector_report.runner.awsapi")
+def test_a_fatal_session_failure_prints_exactly_one_error_line(mock_awsapi, tmp_path, monkeypatch, capsys):
+    """CRITICAL 1: result.error is the bare message but the emitted event is
+    prefixed ('Could not create AWS session: ...'), so string-matching them to
+    suppress the summary line never actually matched - main() printed the
+    error twice. Track whether an error event was seen with a flag instead."""
+    monkeypatch.chdir(tmp_path)
+    mock_awsapi.make_session.side_effect = RuntimeError("no credentials")
+    mock_awsapi.describe_error.side_effect = lambda e: str(e)
+
+    assert cli.main([]) == 1
+    stderr = capsys.readouterr().err
+    assert stderr.count("Error:") == 1
+    assert "no credentials" in stderr
+
+
+@patch("inspector_report.runner.awsapi")
+def test_a_fatal_findings_failure_prints_exactly_one_error_line(mock_awsapi, tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    mock_awsapi.make_session.return_value = MagicMock()
+    mock_awsapi.get_account_id.return_value = "111"
+    mock_awsapi.fetch_findings.side_effect = RuntimeError("throttled")
+    mock_awsapi.describe_error.side_effect = lambda e: str(e)
+
+    assert cli.main([]) == 1
+    stderr = capsys.readouterr().err
+    assert stderr.count("Error:") == 1
+
+
+@patch("inspector_report.runner.awsapi")
 def test_main_returns_1_when_every_write_fails(mock_awsapi, tmp_path, monkeypatch):
     """BLOCKER 3: previously this printed 'Completed with N issue(s); see the Run
     Issues sheet' and exited 2 even though nothing was written at all - there is no

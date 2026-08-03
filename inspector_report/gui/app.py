@@ -322,9 +322,16 @@ class InspectorReportApp:
         """Send Tk callback failures to the log rather than the dead stderr.
 
         Wired to root.report_callback_exception in __init__. Reuses
-        _log_exception's formatting rather than duplicating it here."""
+        _log_exception's formatting rather than duplicating it here. The whole
+        body is guarded: _log_exception ends in a live LogPanel.append() call,
+        and a handler that itself raises (e.g. TclError from a widget mid-
+        teardown) would be worse than the stray callback failure it was meant
+        to record."""
         del exc_type, traceback_obj  # exc_value carries both via __traceback__
-        self._log_exception("Unhandled Tk callback exception", exc_value)
+        try:
+            self._log_exception("Unhandled Tk callback exception", exc_value)
+        except Exception:
+            pass    # a raising exception handler inside Tk is worse than a lost line
 
     def _timestamp(self):
         return datetime.now().strftime("%H:%M:%S")

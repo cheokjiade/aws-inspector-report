@@ -5,11 +5,15 @@ library deprecation warning, a Tk callback traceback - raises AttributeError on
 whichever thread produced it. The shim below makes those writes harmless.
 """
 
+import io
 import sys
 
 
 class _NullStream:
     """Absorbs writes when the process has no console."""
+
+    encoding = "utf-8"
+    errors = "replace"
 
     def write(self, _data):
         return 0
@@ -20,12 +24,41 @@ class _NullStream:
     def isatty(self):
         return False
 
+    def fileno(self):
+        raise io.UnsupportedOperation("_NullStream has no fileno")
+
+    def writable(self):
+        return True
+
+    def readable(self):
+        return False
+
+    def seekable(self):
+        return False
+
+
+def _is_usable(stream):
+    """True when the stream exists and accepts a write.
+
+    A windowed frozen build may hand us either None or a stream object whose
+    write() raises; both must be replaced or a stray library write takes down
+    whichever thread produced it.
+    """
+    if stream is None:
+        return False
+    try:
+        stream.write("")
+        stream.flush()
+    except Exception:
+        return False
+    return True
+
 
 def install_stream_shim():
     """Give the process usable stdout/stderr objects if it has none."""
-    if sys.stdout is None:
+    if not _is_usable(sys.stdout):
         sys.stdout = _NullStream()
-    if sys.stderr is None:
+    if not _is_usable(sys.stderr):
         sys.stderr = _NullStream()
 
 
@@ -36,12 +69,16 @@ def selftest():
     its Tcl/Tk runtime builds cleanly and only fails when a user double-clicks
     it, which is exactly the failure CI should catch instead.
     """
-    import tkinter
+    try:
+        import tkinter
 
-    root = tkinter.Tk()
-    root.withdraw()
-    root.update_idletasks()
-    root.destroy()
+        root = tkinter.Tk()
+        root.withdraw()
+        root.update_idletasks()
+        root.destroy()
+    except Exception as exc:
+        sys.stderr.write("selftest failed: Tk is not usable in this build: {}\n".format(exc))
+        return 1
     return 0
 
 

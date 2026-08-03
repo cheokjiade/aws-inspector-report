@@ -90,19 +90,21 @@ def main(argv=None):
     """Run once and return an exit code: 0 clean, 2 completed with issues, 1 failed."""
     args = parse_args(argv)
     config = config_from_args(args)
-    seen_error = []
+    reported_error = []
 
     def report(event):
         stream = sys.stderr if event.level in ("warning", "error") else sys.stdout
         prefix = {"warning": "Warning: ", "error": "Error: "}.get(event.level, "")
         if event.level == "error":
-            seen_error.append(event.message)
+            # The event stream already told the user why the run failed; the
+            # summary below would only repeat it in different words.
+            reported_error.append(True)
         print(prefix + event.message, file=stream)
 
     result = run(config, progress=report)
 
     if not result.ok:
-        if result.error not in seen_error:
+        if not reported_error:
             print("Error: {}".format(result.error), file=sys.stderr)
         return 1
     if result.issues:
