@@ -1,10 +1,12 @@
 from datetime import datetime, timezone
 from unittest.mock import patch, MagicMock
-from report import (
+from inspector_report.processing import (
     filter_latest_image_findings,
+    latest_digests_from_images,
+)
+from report import (
     fetch_ecr_images,
     fetch_all_ecr_repos,
-    latest_digests_from_images,
 )
 
 

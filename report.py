@@ -11,9 +11,20 @@ import boto3
 import openpyxl
 from openpyxl.styles import Font
 
-
-SEVERITY_ORDER = ["CRITICAL", "HIGH", "MEDIUM", "LOW", "UNTRIAGED"]
-AGE_BUCKETS = ["< 30 days", "30-60 days", "60-90 days", "> 90 days"]
+from inspector_report.ignore import build_ignore_map, parse_ignore_file, partition_by_ignore
+from inspector_report.processing import (
+    AGE_BUCKETS,
+    SEVERITY_ORDER,
+    age_bucket,
+    build_repo_findings,
+    build_repo_summary,
+    build_severity_summary,
+    filter_findings_by_repo,
+    filter_latest_image_findings,
+    get_image_details,
+    latest_digests_from_images,
+    normalize_findings,
+)
 
 
 _LATEST_REPORT_RE = re.compile(
@@ -208,61 +219,6 @@ def apply_history(findings, history, now=None):
     return updated
 
 
-def parse_ignore_file(path):
-    """Parse an ignore-list file into {cve_id: reason}.
-
-    Format: one CVE ID per line. Anything after '#' is treated as the reason
-    (or a comment when the line starts with '#'). Blank lines are skipped.
-    """
-    ignore = {}
-    with open(path) as f:
-        for line in f:
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            if "#" in line:
-                cve, reason = line.split("#", 1)
-                cve = cve.strip()
-                reason = reason.strip()
-            else:
-                cve = line
-                reason = ""
-            if cve:
-                ignore[cve] = reason
-    return ignore
-
-
-def build_ignore_map(args):
-    """Combine --ignore-cve and --ignore-file into {cve_id: reason}."""
-    ignore = {}
-    if getattr(args, "ignore_file", None):
-        ignore.update(parse_ignore_file(args.ignore_file))
-    for cve in getattr(args, "ignore_cve", None) or []:
-        ignore.setdefault(cve, "")
-    return ignore
-
-
-def partition_by_ignore(findings, ignore_map):
-    """Split normalized findings into (active, ignored) by CVE membership.
-
-    Comparison is case-insensitive. Ignored findings get an 'ignore_reason' key
-    copied from ignore_map. Returns shallow copies so callers don't mutate.
-    """
-    if not ignore_map:
-        return list(findings), []
-    upper_map = {k.upper(): v for k, v in ignore_map.items()}
-    active, ignored = [], []
-    for f in findings:
-        cve = (f.get("vulnerability_id") or "").upper()
-        if cve and cve in upper_map:
-            entry = dict(f)
-            entry["ignore_reason"] = upper_map[cve]
-            ignored.append(entry)
-        else:
-            active.append(f)
-    return active, ignored
-
-
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(
         description="Generate an Excel report from AWS Inspector v2 ECR findings."
@@ -331,15 +287,6 @@ def get_account_id(region=None):
         return "unknown"
 
 
-def _get_image_details(finding):
-    """Extract ECR image details from a finding's resources."""
-    for resource in finding.get("resources", []):
-        details = resource.get("details", {}).get("awsEcrContainerImage", {})
-        if details.get("repositoryName"):
-            return details
-    return {}
-
-
 def fetch_all_ecr_repos(region=None):
     """Return the set of all ECR repository names in the account/region.
 
@@ -394,62 +341,6 @@ def fetch_ecr_images(repo_names, region=None):
     return all_images
 
 
-def latest_digests_from_images(all_images):
-    """Derive the latest image digest per repo from fetch_ecr_images output."""
-    latest = {}
-    for repo, images in all_images.items():
-        best = None
-        for img in images:
-            if best is None or img["pushed_at"] > best["pushed_at"]:
-                best = img
-        if best:
-            latest[repo] = best["digest"]
-    return latest
-
-
-def filter_latest_image_findings(raw_findings, ecr_latest=None):
-    """Return findings for the latest (most recent) OR currently in-use images.
-
-    If ecr_latest is provided (dict of repo -> imageDigest), only include
-    'latest' findings for repos where the latest Inspector image matches the
-    latest ECR image. In-use images are always included regardless of push order.
-    """
-    # Track the latest pushedAt per repo
-    latest_by_repo = {}  # repo -> (pushedAt, imageHash)
-    for f in raw_findings:
-        details = _get_image_details(f)
-        repo = details.get("repositoryName")
-        image_hash = details.get("imageHash")
-        pushed_at = details.get("pushedAt")
-        if not repo or not image_hash or not pushed_at:
-            continue
-        if isinstance(pushed_at, str):
-            pushed_at = datetime.fromisoformat(pushed_at.replace("Z", "+00:00"))
-        current = latest_by_repo.get(repo)
-        if current is None or pushed_at > current[0]:
-            latest_by_repo[repo] = (pushed_at, image_hash)
-
-    # Exclude latest-image entries where Inspector's latest differs from ECR's
-    if ecr_latest:
-        for repo in list(latest_by_repo.keys()):
-            ecr_digest = ecr_latest.get(repo)
-            if ecr_digest and latest_by_repo[repo][1] != ecr_digest:
-                del latest_by_repo[repo]
-
-    # Filter findings: keep if it's the valid latest image OR it's currently in use
-    result = []
-    for f in raw_findings:
-        details = _get_image_details(f)
-        repo = details.get("repositoryName")
-        image_hash = details.get("imageHash")
-        in_use = details.get("inUseCount", 0) > 0
-
-        is_latest = repo in latest_by_repo and latest_by_repo[repo][1] == image_hash
-        if is_latest or in_use:
-            result.append(f)
-    return result
-
-
 def fetch_findings(args):
     """Fetch ECR findings from AWS Inspector v2, returning a flat list."""
     kwargs = {}
@@ -485,14 +376,7 @@ def fetch_findings(args):
 
     # Client-side repo filter when multiple repos are specified
     if len(args.repo) > 1:
-        repo_set = set(args.repo)
-        findings = [
-            f for f in findings
-            if any(
-                resource.get("details", {}).get("awsEcrContainerImage", {}).get("repositoryName") in repo_set
-                for resource in f.get("resources", [])
-            )
-        ]
+        findings = filter_findings_by_repo(findings, args.repo)
 
     return findings
 
@@ -823,7 +707,7 @@ def main():
     raw_findings = fetch_findings(args)
     print(f"Retrieved {len(raw_findings)} findings.")
 
-    ignore_map = build_ignore_map(args)
+    ignore_map = build_ignore_map(ignore_file=args.ignore_file, ignore_cves=args.ignore_cve)
     if ignore_map:
         print(f"Ignore list: {len(ignore_map)} CVE ID(s) will be moved to 'Ignored Findings' sheet.")
 
@@ -844,7 +728,7 @@ def main():
     if need_ecr:
         repos_in_findings = set()
         for f in raw_findings:
-            details = _get_image_details(f)
+            details = get_image_details(f)
             repo = details.get("repositoryName")
             if repo:
                 repos_in_findings.add(repo)
@@ -881,7 +765,7 @@ def main():
 
     in_use_digests = set()
     for f in raw_findings:
-        d = _get_image_details(f)
+        d = get_image_details(f)
         if d.get("inUseCount", 0) > 0 and d.get("imageHash"):
             in_use_digests.add(d["imageHash"])
 

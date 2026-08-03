@@ -1,6 +1,6 @@
 from datetime import datetime, timezone, timedelta
 import pytest
-from report import build_severity_summary, build_repo_summary, build_repo_findings
+from inspector_report.processing import build_severity_summary, build_repo_summary, build_repo_findings
 
 
 def make_normalized(severity="HIGH", repo="my-app", age_bucket="< 30 days"):

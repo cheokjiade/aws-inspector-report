@@ -5,22 +5,18 @@ from datetime import datetime, timezone
 import openpyxl
 import pytest
 
-from report import (
+from inspector_report.ignore import (
     build_ignore_map,
     parse_ignore_file,
     partition_by_ignore,
+)
+from report import (
     build_severity_summary,
     build_repo_summary,
     build_repo_findings,
     write_report,
     read_history_from_report,
 )
-
-
-class _Args:
-    def __init__(self, ignore_cve=None, ignore_file=None):
-        self.ignore_cve = ignore_cve or []
-        self.ignore_file = ignore_file
 
 
 def _normalized(vuln_id="CVE-2024-0001", repo="app-a", severity="HIGH", title="Vuln"):
@@ -65,13 +61,19 @@ def test_parse_ignore_file_with_reasons_and_comments(tmp_path):
 def test_build_ignore_map_combines_cli_and_file(tmp_path):
     p = tmp_path / "ignore.txt"
     p.write_text("CVE-2024-FILE  # from file\n")
-    args = _Args(ignore_cve=["CVE-2024-CLI"], ignore_file=str(p))
-    result = build_ignore_map(args)
+    result = build_ignore_map(ignore_file=str(p), ignore_cves=["CVE-2024-CLI"])
     assert result == {"CVE-2024-FILE": "from file", "CVE-2024-CLI": ""}
 
 
 def test_build_ignore_map_empty_when_no_input():
-    assert build_ignore_map(_Args()) == {}
+    assert build_ignore_map() == {}
+
+
+def test_build_ignore_map_file_reason_wins_over_inline_duplicate(tmp_path):
+    p = tmp_path / "ignore.txt"
+    p.write_text("CVE-2024-DUP  # documented reason\n")
+    result = build_ignore_map(ignore_file=str(p), ignore_cves=["CVE-2024-DUP"])
+    assert result == {"CVE-2024-DUP": "documented reason"}
 
 
 # --- partition_by_ignore ---

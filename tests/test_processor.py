@@ -1,6 +1,6 @@
 from datetime import datetime, timezone, timedelta
 import pytest
-from report import normalize_findings, age_bucket
+from inspector_report.processing import normalize_findings, age_bucket
 
 
 def make_finding(severity="HIGH", repo="my-app", days_ago=10, remediation_text=None):
