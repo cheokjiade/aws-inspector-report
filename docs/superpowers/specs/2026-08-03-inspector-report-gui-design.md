@@ -1,7 +1,7 @@
 # Desktop GUI, multi-environment runs, and GitLab CI — Design
 
 Date: 2026-08-03
-Status: Approved (design)
+Status: Approved (design), revised 2026-08-03 after adversarial review
 
 ## Problem
 
@@ -26,8 +26,11 @@ binaries, and repository-level guidance so agents can work on this codebase effe
 - A Tkinter desktop application (`InspectorReport`) that configures and runs reports.
 - Pasted-credentials input per environment, parsed into editable fields.
 - Multiple environments configured and run sequentially in one session.
-- Global report options with optional per-environment overrides.
+- Global report options with a defined set of per-environment overrides.
 - Restructuring `report.py` into an `inspector_report` package shared by GUI and CLI.
+- Converting today's silent fail-open AWS error handling into explicit warnings and
+  hard failures (see [Failure semantics](#failure-semantics)) — a deliberate behaviour
+  change, because a GUI's green "done" badge hides the tells a CLI user would notice.
 - A `.gitlab-ci.yml` that tests on Linux and builds unsigned Windows `.exe` and macOS
   `.app` artifacts on self-managed runners.
 - `AGENTS.md`, a rewritten `CLAUDE.md`, `docs/ARCHITECTURE.md`, and one release skill.
@@ -35,12 +38,15 @@ binaries, and repository-level guidance so agents can work on this codebase effe
 **Out of scope**
 
 - Changing what the reports contain. Sheets, columns, filtering, history preservation
-  and the ignore list behave exactly as specified in [SPEC.md](../../SPEC.md).
+  and the ignore list behave as specified in [SPEC.md](../../SPEC.md), except for the
+  two corrections in [Defects fixed en route](#defects-fixed-en-route).
 - Code signing and notarization (artifacts ship unsigned; documented workaround).
 - Parallel execution of environments.
 - Storing credentials on disk, in any form.
 - Non-Excel output formats.
 - A GUI for editing the CVE ignore file (the app takes a path to one, as the CLI does).
+- Credential paste dialects beyond those listed in [Credential parsing](#credential-parsing)
+  — notably the JSON emitted by `aws sts assume-role`, dropped as YAGNI.
 
 ## Decisions
 
@@ -49,10 +55,11 @@ binaries, and repository-level guidance so agents can work on this codebase effe
 | GUI toolkit | Tkinter (stdlib, `ttk` widgets) | No runtime dependency, ~20–30 MB frozen bundles, real desktop window on both platforms |
 | Credential entry | Paste box parsed into editable, masked fields | Matches the existing copy-from-SSO-portal habit while letting a single wrong field be fixed |
 | Window layout | Environment list + detail pane, shared log | Scales past five environments and shows per-environment status at a glance |
-| Options scope | Global options with per-environment overrides | Severity/ignore policy is usually shared; output folder and region are usually not |
-| Execution | Sequential, one worker thread | Shared AWS rate limits, readable interleaved-free log, trivial cancel |
+| Options scope | Global options with an enumerated set of per-environment overrides | Severity/ignore policy is usually shared; output folder, region and repo filter are account-specific |
+| Execution | Sequential, one worker thread, one run at a time | Shared AWS rate limits, readable log, trivial cancel |
 | Code layout | Split into an `inspector_report` package | GUI and CLI share one engine; smaller files are easier for humans and agents |
-| Artifacts | Unsigned one-file `.exe` and zipped `.app` | No certificates to manage; internal distribution |
+| AWS errors | Credential/permission errors always raise; per-repo errors degrade with a warning event | A GUI hides the "0 repos" tells that make fail-open survivable on a CLI |
+| Artifacts | Unsigned one-file `.exe` and `ditto`-zipped `.app` | No certificates to manage; internal distribution |
 | CI | Self-managed GitLab runners selected by tag | PyInstaller cannot cross-compile |
 
 ## Architecture
@@ -60,50 +67,100 @@ binaries, and repository-level guidance so agents can work on this codebase effe
 ### One engine, two front ends
 
 ```
-RunConfig(name, credentials, region, output_dir, severities, repos,
+RunConfig(name, credentials, region, output_dir, output_name, severities, repos,
           statuses, history_days, ignore_map, skip_latest, skip_cleanup)
         │
         ▼
-runner.run(config, progress, cancel) ──► RunResult(paths, counts, errors)
+runner.run(config, progress, cancel) ──► RunResult(paths, counts, warnings, errors)
         │            │
-        │            └─ progress(Event(env, phase, message, level))
+        │            └─ progress(Event(env, phase, level, message))
         │                 CLI  → stdout (same lines as today)
         │                 GUI  → queue → Tk poller → log pane
         ▼
-awsapi.make_session(credentials, region) → boto3.Session
+awsapi.make_session(credentials, region) → boto3.Session   (session is mandatory downstream)
    fetch_findings(session, …)   fetch_ecr_images(session, …)
    fetch_all_ecr_repos(session) get_account_id(session)
 ```
 
-`RunConfig` is a frozen dataclass. `credentials=None` means "use the ambient
-environment", which is how the CLI preserves today's behaviour exactly.
+`RunConfig` is a frozen dataclass.
+
+- `output_name` carries the CLI's `--output` value: a filename or full path, or `None`
+  for the default `{account}-inspector-report-{YYMMDD}-{HHmm}.xlsx` naming. The GUI
+  always leaves it `None`, which is what keeps history lookup working (SPEC.md:98).
+- `credentials=None` means "resolve from the ambient environment" and is reachable
+  **only from the CLI**. A GUI-built `RunConfig` always carries explicit credentials and
+  an explicit region; a unit test asserts a GUI config can never produce an ambient
+  session. Without this, a mis-parsed paste would silently report on the developer
+  machine's default profile under the label "prod".
+- Every `awsapi` function takes `session` as a required first parameter. No module in
+  the package calls `boto3.client(...)` directly, so `boto3.DEFAULT_SESSION` credential
+  caching cannot leak one environment's credentials into the next.
+- Credential fields are declared `field(repr=False)` so a dataclass repr in a traceback
+  cannot print a secret.
 
 ### Modules
 
 | Module | Responsibility | Depends on |
 |---|---|---|
 | `inspector_report/credentials.py` | Parse a pasted block into `Credentials`. Pure, no IO. | — |
-| `inspector_report/awsapi.py` | Session construction and the four AWS calls. The only module importing boto3. | boto3 |
-| `inspector_report/processing.py` | `normalize_findings`, `age_bucket`, summaries, grouping, latest-image filtering. Pure. | — |
-| `inspector_report/history.py` | Past `-latest.xlsx` discovery, reading, merging, applying. | openpyxl |
+| `inspector_report/awsapi.py` | Session construction and the four AWS calls, with typed error handling. The only module importing boto3. | boto3 |
+| `inspector_report/processing.py` | `normalize_findings`, `age_bucket`, summaries, grouping, latest-image filtering, the multi-repo client-side filter. Pure. | — |
+| `inspector_report/naming.py` | `derive_output_paths(base)`, `derive_sheet_name`, and the history filename pattern. The single source of truth for every generated name. | — |
+| `inspector_report/history.py` | Past `-latest.xlsx` discovery, reading, merging, applying. | openpyxl, naming |
 | `inspector_report/ignore.py` | Ignore-file parsing, `build_ignore_map`, `partition_by_ignore`. | — |
-| `inspector_report/excel.py` | `write_report`, `write_ecr_cleanup_report`. | openpyxl |
+| `inspector_report/excel.py` | `write_report`, `write_ecr_cleanup_report`. | openpyxl, naming |
 | `inspector_report/runner.py` | Orchestration currently in `main()`, emitting progress events. | all of the above |
-| `inspector_report/cli.py` | argparse → `RunConfig`; progress → stdout. | runner |
+| `inspector_report/cli.py` | argparse → `RunConfig`; progress → stdout; exit codes. | runner |
 | `inspector_report/gui/state.py` | Session model: environments, statuses, global options, overrides. Plain Python. | runner |
 | `inspector_report/gui/app.py` and panels | Tk widgets only. No business logic. | tkinter |
 | `report.py` | Entry point: `from inspector_report.cli import main`. | cli |
 
-Existing tests move to per-module test files with mechanically updated imports.
+Existing tests split by module. Four test files need rewriting rather than re-importing
+(see [Testing](#testing)).
 
 ### Invariants
 
-- `excel.py`'s sheet-name truncation and collision suffixing must stay identical to the
-  reader in `history.py`. Changing one without the other silently breaks history lookup.
+- **All generated names come from `naming.py`.** Report paths, per-repo sheet names and
+  the history filename regex are defined once. Today the sheet-name logic is duplicated
+  (`report.py:63-72` and `report.py:703-711`) and has already drifted out of lockstep;
+  a shared function replaces the "keep two copies identical" discipline with structure.
 - GUI widget modules contain no business logic; every decision lives in `gui/state.py`
   so it can be tested headless.
-- Credentials are never written to disk and never appear in the log. The log formatter
-  masks anything matching an access-key or token shape.
+- No module in `inspector_report/` calls `print()` except `cli.py`. A frozen windowed
+  app has `sys.stdout is None`, so a stray `print` on the worker thread raises
+  `AttributeError` in the shipped binary while working fine in development. Enforced by
+  a CI grep.
+- Credentials are never written to disk, never placed in a dataclass repr, and never
+  logged. Log masking works by **exact value** — the formatter holds the secret strings
+  currently in memory and redacts those substrings. Shape-based masking is not viable:
+  an AWS secret key is 40 characters of `[A-Za-z0-9/+]` with no distinguishing prefix.
+
+## Failure semantics
+
+Today every AWS failure degrades silently: `get_account_id` returns `"unknown"`
+(`report.py:328-331`), `fetch_all_ecr_repos` returns an empty set (`report.py:362-363`),
+and `fetch_ecr_images` skips a repo on any exception (`report.py:392-394`). A token that
+expires mid-run therefore produces a plausible-looking but wrong report: missing repos in
+the cleanup sheet, no clean-repo zero-rows, and latest-image filtering silently falling
+back to "keep everything" (`report.py:434-437`).
+
+The package replaces this with three tiers:
+
+| Tier | Conditions | Behaviour |
+|---|---|---|
+| **Fatal** | `ExpiredToken*`, `UnrecognizedClientException`, `InvalidClientTokenId`, `AccessDenied*`, `EndpointConnectionError`, incomplete credentials | Raise. The runner ends that environment as `failed` with a translated message. Other environments still run. |
+| **Warning** | Per-repo errors that are genuinely local (`RepositoryNotFoundException`, throttling after retries) | Emit a `warning` progress event naming the repo; continue. The environment ends as `done with N warnings`, never a silent `done`. |
+| **Silent** | Nothing | — |
+
+`get_account_id` failure is fatal for the environment. Its current `"unknown"` fallback
+is doubly harmful once environments multiply: the history regex requires digits
+(`report.py:19-21`) so history silently switches off, and two environments failing STS in
+the same minute write to the same filename. The CLI keeps the legacy fallback behind a
+warning for backwards compatibility; the GUI never uses it.
+
+**Exit codes:** `cli.main()` returns `1` when `RunResult.errors` is non-empty and
+re-raises on a total failure, preserving today's "scheduled task sees a non-zero exit"
+behaviour that would otherwise be lost when `main()` stops letting exceptions propagate.
 
 ## Credential parsing
 
@@ -114,16 +171,23 @@ Existing tests move to per-module test files with mechanically updated imports.
 - `set KEY=value` (cmd.exe)
 - `$env:KEY = "value"` (PowerShell)
 - an ini block, with or without a `[profile]` header (`aws_access_key_id = …`)
-- the JSON emitted by `aws sts assume-role` and
-  `aws configure export-credentials --format process`
 
 Recognised keys: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`,
 `AWS_REGION` / `AWS_DEFAULT_REGION`, `AWS_CREDENTIAL_EXPIRATION` /
 `AWS_SESSION_EXPIRATION`. Values may be single- or double-quoted and may carry a trailing
 semicolon; CRLF and blank lines are tolerated. Unrecognised non-blank lines produce
-warnings displayed next to the box; they never abort parsing.
+warnings displayed next to the box; they never abort parsing. `AWS_PROFILE` gets a
+targeted warning ("profiles are CLI-only") rather than a generic one.
 
 `Credentials` carries `access_key`, `secret_key`, `session_token`, `region`, `expires_at`.
+Parsing succeeds partially, but a run requires access key, secret key and region to be
+non-empty — a partial credential set otherwise fails deep inside botocore's signer with
+an unrecognisable `TypeError`.
+
+On a successful parse the paste box is cleared (the parsed fields become the editable
+source of truth) and the widget is created with `undo=False`, so the secret does not
+linger in a Tk undo stack for the session's lifetime. The README notes that Windows
+clipboard history (Win+V) retains the pasted block outside the application entirely.
 
 ## GUI behaviour
 
@@ -137,25 +201,28 @@ warnings displayed next to the box; they never abort parsing.
 | [+ Add] [Duplicate]  |  Name    [prod                       ]  |
 | [Remove]             |  Paste credentials:                    |
 | -------------------- |  +----------------------------------+  |
-| * dev      done      |  | export AWS_ACCESS_KEY_ID=ASIA... |  |
+| * dev      done (2!) |  | export AWS_ACCESS_KEY_ID=ASIA... |  |
 | * staging  expired   |  | export AWS_SECRET_ACCESS_KEY=... |  |
-| > prod     verified  |  | export AWS_SESSION_TOKEN=IQo...  |  |
-|                      |  +----------------------------------+  |
+| > prod     verified  |  +----------------------------------+  |
 |                      |  Access Key [ASIA5R2...]               |
 |                      |  Secret     [************]     [show]  |
 |                      |  Token      [************]     [show]  |
 |                      |  Region     [us-east-1        v]       |
 |                      |  [Test connection]                     |
 |                      |   account 1234...5678  expires in 1h47m|
-|                      |  [ ] Override global options           |
-|                      |  Output dir (override) [ ...  ][Browse]|
-| -------------------- |  Reports written:                      |
-| [Run all] [Run this] |   1234-inspector-report-260803-1412... |
-| [Cancel]             |   [Open folder]                        |
+|                      |  Overrides for this environment:       |
+|                      |   [ ] Output folder [ ...    ][Browse] |
+|                      |   [ ] Repositories  [ ...            ] |
+| -------------------- |   [ ] Severity / history / ignore file |
+| [Run all] [Run this] |  Reports written:                      |
+| [Cancel]             |   1234-inspector-report-260803-1412... |
+|                      |   [Open folder]                        |
 +----------------------+----------------------------------------+
-| Global options: severity [x][x][x][x][ ]  history [60] days   |
-| ignore file [cves.txt][Browse]  reports [x]main [x]latest [x]cleanup |
-| output dir [E:\reports                            ][Browse]   |
+| Global options: severity [x]Crit [x]High [x]Med [x]Low [x]Untriaged |
+| status [x]ACTIVE [ ]SUPPRESSED [ ]CLOSED   history [60] days   |
+| ignore file [cves.txt][Browse]  ignore CVEs [CVE-2024-1,...]   |
+| extra reports [x] latest-image  [x] ECR cleanup                |
+| output dir [E:\reports                            ][Browse]    |
 +---------------------------------------------------------------+
 | Log                                       [Copy] [Save] [Clear]|
 | 14:12:03 [prod] Fetching findings from Inspector v2...         |
@@ -164,36 +231,64 @@ warnings displayed next to the box; they never abort parsing.
 +---------------------------------------------------------------+
 ```
 
+Every CLI flag has a GUI home: severity, status, repo filter, history days, ignore file,
+ignore CVEs, output folder, skip-latest, skip-cleanup. The main report is always written
+(there is no `--skip-main` today, and the other two filenames derive from it), so it is
+stated rather than offered as a checkbox.
+
+**Severity semantics:** all five boxes checked (the default) means *no severity filter*
+— `severities=[]`, matching `report.py:470-473`. Sending five explicit `EQUALS` values
+instead would exclude findings whose label Inspector omits, which `normalize_findings`
+maps to `UNTRIAGED` (`report.py:522-523`). Unchecking any box switches to an explicit
+filter list, and unchecking `Untriaged` is what excludes them.
+
+**Per-environment overrides** are exactly three groups: output folder, repository filter,
+and the reporting policy group (severity, status, history days, ignore file, ignore CVEs).
+Region is always per-environment because it lives with the credentials. The repository
+filter is *not* usefully global — repository names are account-specific, and a global
+list applied to the wrong account yields an almost-empty workbook that reports success.
+
 ### Environment state machine
 
 ```
-not_configured ──paste+test──► verified ──2h clock──► expired
-                                  │                     │
-                              run │                 re-paste
-                                  ▼                     │
-                               running ──► done ◄───────┘
-                                  └─────► failed
+not_configured ──paste+test──► verified ──expiry/timer──► expired
+                                  │                         │
+                              run │                    re-paste
+                                  ▼                         │
+                               running ──► done ◄───────────┘
+                                  ├──────► done_with_warnings
+                                  └──────► failed
 ```
 
-A 30-second timer re-evaluates `verified` environments and flips them to `expired` when
-`expires_at` has passed, so staleness is visible before a run starts rather than three
-minutes into a fetch. When the paste carries no expiry, the app shows "verified HH:MM"
-and marks it stale after two hours.
+A 30-second timer moves `verified` to `expired` when `expires_at` has passed. When the
+paste carries no expiry the app shows "verified HH:MM" and marks it stale after two
+hours — but that clock starts at *paste* time, not at token issue, so the heuristic is
+treated as advisory only: an expired-looking environment can still be run after a
+confirmation, and the authority on expiry is always the AWS error. Before starting an
+environment whose known remaining lifetime is under 15 minutes, the app warns in the log.
 
 ### Run behaviour
 
-- **Run all** processes environments top to bottom. Unconfigured or expired environments
-  are skipped with an explicit log line — never silently.
-- **Run this** re-runs the selected environment only.
-- **Cancel** sets a flag checked between phases and between API pagination pages; the
-  current environment stops and the run ends.
+- **Run all** processes environments top to bottom. Unconfigured environments are skipped
+  with an explicit log line — never silently.
+- **Run this** re-runs the selected environment only. All run buttons are disabled while
+  a worker is alive, so two runs can never share an output folder.
+- **Cancel** sets a flag checked between phases, between API pagination pages, and
+  between repositories inside the ECR sweep (`report.py:376-394` is one phase that loops
+  over every repository and would otherwise ignore Cancel for minutes). A cancelled
+  environment ends as `failed("cancelled")` and lists whatever files it did write.
+- The worker body is wrapped in `try/finally` that always posts a terminal event, so an
+  unexpected exception cannot leave the UI stuck in `running`.
+- Closing the window during a run prompts, then joins the worker rather than killing it
+  mid-`wb.save()`.
+- All workbook writes go to a temporary file and are moved into place with `os.replace()`.
+  A half-written file carrying a valid `-latest.xlsx` name would otherwise become
+  unreadable history — and since `read_history_from_report` swallows load errors
+  (`report.py:110-111`), every first-discovered date for that account would silently
+  reset to "today" on the next run.
 - A failure in one environment never aborts the others. The run ends with a summary:
   `2 succeeded, 1 failed (staging: expired credentials)`.
-- Per-environment results list the written file paths with an **Open folder** button.
-- History lookup continues to scan the output folder of the run, filtered to that run's
-  account ID (as today). Environments pointed at the same output folder therefore keep
-  separate histories; environments given per-environment output folders keep their
-  reports separate as well.
+- The log pane drains at most 200 events per tick and keeps the last 10,000 lines.
 
 ### Error translation
 
@@ -203,7 +298,31 @@ and marks it stale after two hours.
 | `AccessDeniedException`, `UnauthorizedException` | missing permission `<api>` for account `<id>` |
 | `UnrecognizedClientException`, `InvalidClientTokenId` | access key not valid in region `<region>` |
 | `EndpointConnectionError` | cannot reach AWS in region `<region>` — check the region and network |
+| `PermissionError` on save | `<file>` is open in Excel — close it and re-run |
+| incomplete credentials | access key, secret key and region are all required |
 | anything else | the exception message, plus the full traceback in the log |
+
+### Output paths and history isolation
+
+`naming.derive_output_paths(base)` replaces `args.output.replace(".xlsx", "-latest.xlsx")`
+(`report.py:876, 889`), which mangles any path containing `.xlsx` more than once and,
+given `--output myreport`, writes all three reports to the same file. The new function
+appends the suffix before a validated `.xlsx` extension.
+
+If the main report path already exists, a `-2`, `-3` uniquifier is inserted before the
+extension, so a re-run inside the same minute cannot overwrite the previous report set.
+The history filename pattern accepts that optional uniquifier.
+
+History lookup scans the run's output folder filtered to the run's account ID, as today.
+Two environments for the *same* account (for example the same account in two regions)
+sharing one output folder would cross-contaminate first-discovered dates, since history
+matches on `(repo, title)` only (`report.py:143`). The GUI detects this — two verified
+environments with the same account ID and the same effective output folder — and warns,
+recommending a per-environment output folder.
+
+Filename timestamps are generated in local time (`report.py:819`) but parsed as UTC
+(`report.py:34-35`), skewing the history window by the local UTC offset. `naming.py`
+parses them as local time to match generation.
 
 ### Persistence
 
@@ -211,14 +330,41 @@ Non-secret configuration auto-saves to
 `%APPDATA%\InspectorReport\session.json` (Windows) or
 `~/Library/Application Support/InspectorReport/session.json` (macOS): environment names,
 regions, output folders, global options, per-environment overrides, window geometry.
-It loads at startup. **File → Clear saved configuration** deletes it.
+Written atomically (temp file + `os.replace`); an unparseable file is treated as "no
+saved configuration" rather than crashing startup. **File → Clear saved configuration**
+deletes it.
 
 Credentials live in memory only for the lifetime of the process.
+
+## Defects fixed en route
+
+Two pre-existing defects sit directly on the path of this work and are fixed as part of
+the extraction, both requiring the writer and the history reader to change together:
+
+1. **Zero-row repositories steal sheet names.** `_repos_in_order_from_summary`
+   (`report.py:75-86`) returns every Repository Summary row, and the reader allocates a
+   collision-suffixed name for each (`report.py:124-128`) — but the writer only creates
+   sheets for repositories that *have* findings (`report.py:703-711`). Since clean repos
+   became zero-rows, a repository with no findings whose name shares a 31-character
+   truncation with one that has findings takes the base name during reading, so the
+   reader attributes the second repo's findings to the first and loses the second's
+   history entirely. Fix: the reader skips zero-total rows when allocating names,
+   mirroring the writer's input exactly. Regression test: a zero-row plus a colliding
+   long name, round-tripped.
+2. **Repository names containing `/` crash the run.** ECR namespaced names (`team/app`)
+   are rejected by openpyxl's sheet-title validation, aborting after all fetching is
+   done. Fix: `derive_sheet_name` replaces the characters openpyxl rejects
+   (`\ / * ? : [ ]`) with `-` before truncation, in writer and reader alike. Repository
+   names in the summary sheet remain the untouched originals, so history keys are
+   unaffected.
+
+`docs/SPEC.md` is updated for both, alongside the phase-0 drift listed below.
 
 ## Packaging
 
 `packaging/inspector-report.spec` drives both platforms: windowed mode, `--onefile` on
 Windows, `.app` bundle on macOS. The version is read from `inspector_report.__version__`.
+PyInstaller is pinned to an exact version in `requirements-build.txt`.
 
 | Platform | Artifact |
 |---|---|
@@ -226,42 +372,64 @@ Windows, `.app` bundle on macOS. The version is read from `inspector_report.__ve
 | macOS | `InspectorReport-<version>-macos-<arch>.zip` (contains `InspectorReport.app`) |
 | both | `SHA256SUMS.txt` |
 
-Artifacts are unsigned. The README documents the one-time Gatekeeper workaround
-(right-click → Open, or `xattr -dr com.apple.quarantine InspectorReport.app`) and the
-Windows SmartScreen prompt.
+- `<arch>` comes from the build Python's `platform.machine()`, not `uname -m`, so an
+  x86_64 Python running under Rosetta on an Apple Silicon runner is labelled correctly.
+  Only the runner's architecture is built; the README states which Macs that binary
+  supports and that an x86_64 build runs on Apple Silicon via Rosetta while the reverse
+  is not true.
+- The `.app` is zipped with `ditto -c -k --keepParent`, which preserves the symlinks
+  inside a bundle that `zip` and PowerShell's `Compress-Archive` corrupt.
+- Artifacts are unsigned. The README documents the current macOS bypass — System
+  Settings → Privacy & Security → **Open Anyway** — since the older right-click → Open
+  gesture no longer works for unsigned apps on macOS 15, plus the Windows SmartScreen
+  prompt.
+- The GUI entry point installs a null-writer shim on `sys.stdout`/`sys.stderr` and sets
+  `Tk.report_callback_exception` to the log, because a windowed frozen app has no
+  standard streams.
 
 ## GitLab CI
 
 | Stage | Job | Runner tag | Rules | Produces |
 |---|---|---|---|---|
 | test | `test:linux` | `docker` (`python:3.11`) | every push and MR | pytest + JUnit report |
+| test | `check:version` | `docker` | tags only | fails if the tag ≠ `inspector_report.__version__` |
 | build | `build:windows` | `windows` | default branch, tags | Windows `.exe` |
 | build | `build:macos` | `macos` | default branch, tags | macOS `.app` zip |
 | package | `checksums` | `docker` | default branch, tags | `SHA256SUMS.txt` |
 | release | `release` | `docker` | tags only | GitLab Release linking artifacts |
 
-Both build jobs run the same three steps in their native shell: create a venv,
-`pip install -r requirements.txt pyinstaller`, run the spec. Pip cache keyed on
-`requirements.txt`. Artifacts expire after 30 days, except on tags. The release job
-fails if the git tag does not match `inspector_report.__version__`.
-
-No CI/CD variables and no secrets are required.
+- The version check runs in the **test** stage so a mistagged release fails before the
+  binaries are built and attached, not after.
+- Both build jobs run the same three steps in their native shell: create a **fresh** venv
+  in the build directory (shell executors keep state between jobs, so a reused venv
+  silently carries yesterday's dependencies), `pip install -r requirements.txt
+  -r requirements-build.txt`, run the spec. Pip cache keyed on the requirements files.
+- The macOS job asserts `python -c "import tkinter"` before building, and both build jobs
+  execute the frozen binary with `--selftest` (a hidden flag that constructs and destroys
+  the Tk root, then exits 0) so a bundle that cannot start is caught in CI rather than by
+  a user.
+- Artifacts expire after 30 days, except on tags.
+- No CI/CD variables and no secrets are required.
 
 **`docs/RUNNERS.md`** documents the runner prerequisites:
 
 - Windows runner: `shell` executor (PowerShell), python.org Python 3.11+ (Tk included), git.
 - macOS runner: `shell` executor, python.org Python 3.11+ **or** Homebrew Python plus
   `python-tk`, Xcode command-line tools, git.
-- Docker runner for tests and release jobs.
+- A `docker`-tagged runner for the test, checksum and release jobs. Without one those
+  jobs stay pending forever and every merge request blocks, so the migration checklist
+  verifies it exists **before** the pipeline is enabled.
 
 ## Repository migration
 
 A README checklist: create the GitLab project, `git remote add gitlab …`, push all
-branches and tags, add `.gitlab-ci.yml`, register the two runners with the `windows` and
-`macos` tags. Two housekeeping files land at the same time:
+branches and tags, confirm the three runner tags resolve, run a trial pipeline on a
+branch, then enable it on the default branch. Two housekeeping commits land alongside:
 
-- `.gitattributes` — `* text=auto`, `*.py text eol=lf` — so a Windows runner and a macOS
-  runner checking out the same tree do not produce spurious diffs.
+- `.gitattributes` (`* text=auto`, `*.py text eol=lf`) **plus a dedicated
+  `git add --renormalize .` commit**, so the existing mixed line endings (git already
+  warns on `tests/test_ecr_cleanup.py` and `tests/test_latest_image.py`) are normalised
+  once instead of polluting every later diff.
 - `.gitignore` additions for the generated `aws-inspector-report.zip` and stray HTML in
   the repository root.
 
@@ -280,12 +448,23 @@ Written last, so it documents what was actually built.
 
 | Area | Approach |
 |---|---|
-| `credentials.py` | Unit tests for every paste dialect, quoting, CRLF, partial and malformed input, and warning emission |
+| `credentials.py` | Unit tests for every paste dialect, quoting, CRLF, partial and malformed input, warning emission, and the `AWS_PROFILE` case |
+| `naming.py` | Output-path derivation (including `myreport`, `a.xlsx.xlsx`, uniquifiers), sheet-name truncation/collision/sanitisation, history filename round-trip |
 | `processing.py`, `ignore.py`, `history.py`, `excel.py` | Existing tests, moved and re-imported |
-| `awsapi.py` | Session construction asserted; fetchers tested against a stub session |
-| `runner.py` | Orchestration tested with a fake session and a recording progress callback; asserts phase order, per-environment isolation, and cancel |
-| `gui/state.py` | Headless tests for the state machine, expiry transitions, override resolution, run eligibility, and persistence round-trip (including "no secret is ever serialised") |
-| Tk widgets | Not unit-tested; smoke-checked by launching the app |
+| `awsapi.py` | Stub-session tests asserting the three error tiers: expiry raises, repo-not-found warns, and no function reaches for an ambient session |
+| `runner.py` | Fake session plus a recording progress callback; asserts phase order, per-environment isolation, cancel between pages and repos, warning propagation, and exit-code mapping |
+| `gui/state.py` | Headless tests for the state machine, expiry transitions, override resolution, run eligibility, same-account/same-folder detection, and a persistence round-trip asserting no secret is serialised |
+| Frozen binary | `--selftest` executed in both build jobs |
+| Tk widgets | Not unit-tested |
+
+Four existing test files are **rewrites, not import updates**, because they patch by
+string path or drive `main()` directly: `tests/test_fetcher.py` (patches
+`report.boto3.client`), `tests/test_integration.py` (patches `report.boto3.client`,
+drives `main()` through `sys.argv`), `tests/test_filename_default.py` (patches
+`report.datetime`, `report.get_account_id`, `report.write_report`), and the four
+`@patch("report.boto3")` tests in `tests/test_latest_image.py`. The naming behaviour
+those tests cover is re-pinned first as unmocked `naming.py` unit tests, so the contract
+survives the transition.
 
 CI runs `python -m pytest tests/ -v` on Linux. GUI tests must not require a display.
 
@@ -293,21 +472,37 @@ CI runs `python -m pytest tests/ -v` on Linux. GUI tests must not require a disp
 
 Each phase ends with a green test suite and is reviewable on its own.
 
-0. Commit the pending Tags / In Use work; update README and SPEC to match it.
-1. Extract the package (`credentials` stub, `awsapi`, `processing`, `history`, `ignore`,
-   `excel`); move tests; keep the CLI byte-compatible.
-2. Add `RunConfig` and `runner.run()` with progress events; CLI switches to it.
+0. Commit the pending Tags / In Use work. Update README and SPEC for the drift it
+   introduced: per-repo sheets now have 8 columns, not 6 (SPEC.md:60-69 vs
+   `report.py:713`); in-use images are included alongside the latest image, so the
+   "if and only if" rule at SPEC.md:87 is false (`report.py:447-449`); sheet 2 of the
+   cleanup report is now "Retained Images" with a Reason column (SPEC.md:105-106 vs
+   `report.py:787-789`); in-use digests are excluded from Images to Delete
+   (`report.py:771-774`); the delete command puts `--region` last (SPEC.md:110 vs
+   `report.py:780-781`).
+1. Extract `naming.py` with tests **first**, then the rest of the package
+   (`processing`, `history`, `ignore`, `excel`, `awsapi`); move tests and retarget mock
+   paths; fix the two defects in [Defects fixed en route](#defects-fixed-en-route);
+   keep `main()` in place and the CLI byte-compatible.
+2. Thread the mandatory `Session` through `awsapi`, add the three error tiers, add
+   `RunConfig` and `runner.run()` with progress events; CLI switches to the runner and
+   gains explicit exit codes. Rewrite the four mock-heavy test files here.
 3. Implement credential parsing and its test suite.
 4. Implement `gui/state.py`, tested headless.
-5. Build the Tk UI on top of the state model.
-6. PyInstaller spec, `.gitlab-ci.yml`, `docs/RUNNERS.md`, `.gitattributes`, README updates.
+5. Build the Tk UI on top of the state model, including the stdout/stderr shim and
+   `--selftest`.
+6. PyInstaller spec, `.gitlab-ci.yml`, `docs/RUNNERS.md`, `.gitattributes` plus the
+   renormalise commit, README updates. This phase's green criterion is a valid pipeline
+   config and a passing **local** PyInstaller build; the CI build jobs can only be
+   verified once the runners are registered.
 7. `AGENTS.md`, `CLAUDE.md` rewrite, `docs/ARCHITECTURE.md`, release skill.
 
 ## Risks
 
 | Risk | Mitigation |
 |---|---|
-| Frozen macOS app launches to nothing because the build Python lacked Tk | `docs/RUNNERS.md` states the requirement; the macOS build job asserts `python -c "import tkinter"` before running PyInstaller |
-| A credential dialect the parser does not recognise | Fields stay editable, warnings are shown rather than swallowed, and the paste box keeps its text so nothing is lost |
-| Restructure silently changes report output | Phase 1 changes imports only; the existing suite is the regression net, and CLI output lines are preserved verbatim |
+| Frozen macOS app launches to nothing because the build Python lacked Tk | `docs/RUNNERS.md` states the requirement; the build jobs run `--selftest` against the frozen binary |
+| A credential dialect the parser does not recognise | Fields stay editable and warnings are shown rather than swallowed; a missing required field blocks the run with a clear message instead of failing inside botocore |
+| Restructure silently changes report output | `naming.py` tests are written before the move; phase 1 is otherwise imports-only; CLI output lines and exit codes are pinned by tests |
+| Tightening fail-open handling turns previously "successful" runs into failures | Intended: those runs were producing wrong reports. Per-repo errors still degrade, but as visible warnings, and the environment status distinguishes `done` from `done with warnings` |
 | Windows SmartScreen blocks the unsigned exe for some users | Documented in the README, with signing available later purely as a CI change |
