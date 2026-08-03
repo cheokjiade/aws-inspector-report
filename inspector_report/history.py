@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 
 import openpyxl
 
-from .issues import Issue, RUN_ISSUES_SHEET
+from .issues import Issue, RUN_ISSUES_SHEET, HISTORY_MARKER_PREFIX
 from .naming import derive_sheet_name, parse_report_filename
 from .processing import age_bucket
 
@@ -72,12 +72,21 @@ def _parse_history_date(value):
     return None
 
 
+_SAFE_MARKER = "{} Yes".format(HISTORY_MARKER_PREFIX)
+
+
 def report_is_history_safe(workbook):
-    """False when the report records that missing data changed which findings it lists."""
+    """False when the report records that missing data changed which findings it lists.
+
+    Trustworthy only when the Run Issues sheet is absent (the run had nothing to
+    report) or its marker reads exactly "{prefix} Yes". A blank or malformed marker is
+    untrusted rather than assumed safe - guessing wrong here would silently poison every
+    future report's first-discovered dates with data that was known to be incomplete.
+    """
     if RUN_ISSUES_SHEET not in workbook.sheetnames:
         return True
-    marker = workbook[RUN_ISSUES_SHEET].cell(2, 1).value or ""
-    return not str(marker).strip().lower().endswith("no")
+    marker = workbook[RUN_ISSUES_SHEET].cell(2, 1).value
+    return marker is not None and str(marker).strip() == _SAFE_MARKER
 
 
 def read_history_from_report(path):
@@ -155,32 +164,48 @@ def read_history_from_report(path):
 def load_history(search_dir, account_id, max_age_days, now=None, on_issue=None):
     """Merge historical first-discovered dates across qualifying past reports.
 
-    Earliest date wins per (repo, title). Unreadable or untrustworthy reports are
-    skipped and reported through on_issue rather than printed - nothing inside the
-    package may print, because a frozen windowed app has no stdout.
+    Earliest date wins per (repo, title). A past report that simply had no entries is
+    not an issue - only an unreadable file or one marked untrustworthy for history is
+    reported through on_issue, and each gets its own code so a healthy run with a clean
+    (empty) history report is never mistaken for a partial one. Nothing here prints;
+    a frozen windowed app has no stdout.
     """
     merged = {}
     for path in find_history_reports(search_dir, account_id, max_age_days, now=now):
+        scope = os.path.basename(path)
         try:
-            per_report = read_history_from_report(path)
+            wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
         except Exception as exc:
             if on_issue:
                 on_issue(Issue(
                     phase="history",
-                    scope=os.path.basename(path),
+                    scope=scope,
                     code="history-unreadable",
                     message=str(exc),
                     effect="First-discovered dates from this past report were not applied.",
                 ))
             continue
-        if not per_report and on_issue:
-            on_issue(Issue(
-                phase="history",
-                scope=os.path.basename(path),
-                code="history-skipped",
-                message="Past report contributed no entries (unreadable, empty, or marked untrustworthy).",
-                effect="First-discovered dates from this past report were not applied.",
-            ))
+
+        try:
+            safe = report_is_history_safe(wb)
+        finally:
+            wb.close()
+
+        if not safe:
+            if on_issue:
+                on_issue(Issue(
+                    phase="history",
+                    scope=scope,
+                    code="history-untrusted",
+                    message="The past report recorded missing data and was marked untrustworthy for history.",
+                    effect="First-discovered dates from this past report were not applied.",
+                ))
+            continue
+
+        # report_is_history_safe already confirmed this report is safe to read, so
+        # read_history_from_report's own (re-)check of the same marker is redundant
+        # here but harmless - it keeps that function correct for its other callers.
+        per_report = read_history_from_report(path)
         for key, date in per_report.items():
             if key not in merged or date < merged[key]:
                 merged[key] = date

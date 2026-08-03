@@ -67,6 +67,25 @@ def test_run_emits_events_in_phase_order(aws, tmp_path):
     assert all(e.env == "prod" for e in events)
 
 
+def test_incomplete_credentials_is_fatal_and_writes_nothing(tmp_path):
+    """Exercises the real awsapi.make_session (not the stubbed module), so this
+    proves runner.run's try/except around make_session actually surfaces the
+    ValueError as a fatal RunResult with no files written."""
+    from inspector_report.credentials import Credentials
+
+    config = runner.RunConfig(
+        name="prod", output_dir=str(tmp_path), history_days=0,
+        credentials=Credentials(access_key="AKIA1", secret_key="", region="us-east-1"),
+    )
+    result = runner.run(config)
+    assert not result.ok
+    assert result.paths == []
+    assert list(tmp_path.iterdir()) == []
+    assert "access key" in result.error.lower()
+    assert "secret key" in result.error.lower()
+    assert "region" in result.error.lower()
+
+
 def test_identity_failure_is_fatal_and_writes_nothing(aws, tmp_path):
     aws.get_account_id.side_effect = _client_error("ExpiredTokenException")
     result = runner.run(_config(tmp_path))
@@ -191,6 +210,35 @@ def test_cancelled_run_marks_the_latest_report_untrustworthy(aws, tmp_path):
         assert ws.cell(2, 1).value.endswith("No")
 
 
+def test_write_failure_permission_error_is_translated(aws, tmp_path):
+    """A Windows user with the workbook open in Excel gets a translated message
+    rather than a raw '[Errno 13] Permission denied'. Uses the real describe_error
+    (the `aws` fixture stubs it to str(e) by default) to prove the translation is
+    actually wired into the write-failure path, not just implemented in isolation."""
+    from inspector_report.awsapi import describe_error as real_describe_error
+    aws.describe_error.side_effect = real_describe_error
+
+    exc = PermissionError(13, "Permission denied")
+    exc.filename = "locked.xlsx"
+    with patch("inspector_report.runner.excel.write_report", side_effect=exc):
+        result = runner.run(_config(tmp_path))
+    issue = [i for i in result.issues if i.code == "write-failed"][0]
+    assert "open in another program" in issue.message
+    assert "Errno 13" not in issue.message
+
+
+def test_all_writes_failing_is_fatal_and_writes_nothing(aws, tmp_path):
+    """BLOCKER 3: with no workbook written at all, there is no 'Run Issues' sheet for
+    anyone to consult, so this must be fatal (ok is False) rather than the degraded
+    exit-2 path."""
+    with patch("inspector_report.runner.excel.write_report", side_effect=RuntimeError("disk full")), \
+         patch("inspector_report.runner.excel.write_ecr_cleanup_report", side_effect=RuntimeError("disk full")):
+        result = runner.run(_config(tmp_path))
+    assert not result.ok
+    assert result.paths == []
+    assert "disk full" in result.error
+
+
 def test_write_failure_does_not_abort_the_other_reports(aws, tmp_path):
     result = {}
     with patch("inspector_report.runner.excel.write_report", side_effect=[RuntimeError("disk full"), None]):
@@ -218,6 +266,16 @@ def test_skip_flags_reduce_outputs(aws, tmp_path):
 def test_output_name_overrides_default(aws, tmp_path):
     result = runner.run(_config(tmp_path, output_name="custom.xlsx"))
     assert os.path.basename(result.paths[0]) == "custom.xlsx"
+
+
+def test_explicit_output_name_is_not_uniquified_and_overwrites(aws, tmp_path):
+    """BLOCKER 4: the -N uniquifier exists only to protect a same-minute default-named
+    re-run. An explicit --output must overwrite, as it always did - anything downstream
+    reading a fixed filename must keep seeing the same path, not a fresh -2, -3, ..."""
+    first = runner.run(_config(tmp_path, output_name="fixed.xlsx"))
+    second = runner.run(_config(tmp_path, output_name="fixed.xlsx"))
+    assert first.paths == second.paths
+    assert os.path.basename(first.paths[0]) == "fixed.xlsx"
 
 
 def test_second_run_does_not_overwrite_the_first(aws, tmp_path):

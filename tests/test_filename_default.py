@@ -1,6 +1,6 @@
 from unittest.mock import MagicMock, patch
 
-from inspector_report import cli, runner
+from inspector_report import cli
 
 
 @patch("inspector_report.runner.awsapi")
@@ -41,6 +41,29 @@ def test_main_returns_2_when_the_run_had_issues(mock_awsapi, tmp_path, monkeypat
 
 
 @patch("inspector_report.runner.awsapi")
+def test_degraded_run_puts_warning_on_stderr_and_progress_on_stdout(mock_awsapi, tmp_path, monkeypatch, capsys):
+    """The event stream is the only place a warning is printed - main() must not
+    also re-print result.error, and the warning must be typographically distinct
+    (on stderr, prefixed) from ordinary progress lines on stdout."""
+    monkeypatch.chdir(tmp_path)
+    mock_awsapi.make_session.return_value = MagicMock()
+    mock_awsapi.get_account_id.return_value = "111"
+    mock_awsapi.fetch_findings.return_value = []
+    mock_awsapi.fetch_all_ecr_repos.side_effect = RuntimeError("denied")
+    mock_awsapi.fetch_ecr_images.return_value = {}
+    mock_awsapi.describe_error.side_effect = lambda e: str(e)
+
+    exit_code = cli.main([])
+    captured = capsys.readouterr()
+
+    assert exit_code == 2
+    assert "Warning:" in captured.err
+    assert "denied" in captured.err
+    assert "Warning:" not in captured.out
+    assert "Fetching findings from AWS Inspector v2..." in captured.out
+
+
+@patch("inspector_report.runner.awsapi")
 def test_main_returns_1_when_the_run_failed(mock_awsapi, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     # make_session failure is unconditionally fatal (unlike get_account_id, which the
@@ -50,6 +73,59 @@ def test_main_returns_1_when_the_run_failed(mock_awsapi, tmp_path, monkeypatch):
     mock_awsapi.describe_error.side_effect = lambda e: str(e)
 
     assert cli.main([]) == 1
+
+
+@patch("inspector_report.runner.awsapi")
+def test_main_returns_1_when_every_write_fails(mock_awsapi, tmp_path, monkeypatch):
+    """BLOCKER 3: previously this printed 'Completed with N issue(s); see the Run
+    Issues sheet' and exited 2 even though nothing was written at all - there is no
+    sheet anywhere to see."""
+    monkeypatch.chdir(tmp_path)
+    mock_awsapi.make_session.return_value = MagicMock()
+    mock_awsapi.get_account_id.return_value = "111"
+    mock_awsapi.fetch_findings.return_value = []
+    mock_awsapi.fetch_all_ecr_repos.return_value = set()
+    mock_awsapi.fetch_ecr_images.return_value = {}
+    mock_awsapi.describe_error.side_effect = lambda e: str(e)
+
+    with patch("inspector_report.runner.excel.write_report", side_effect=RuntimeError("disk full")), \
+         patch("inspector_report.runner.excel.write_ecr_cleanup_report", side_effect=RuntimeError("disk full")):
+        exit_code = cli.main([])
+
+    assert exit_code == 1
+    assert list(tmp_path.iterdir()) == []
+
+
+@patch("inspector_report.runner.awsapi")
+def test_main_returns_2_when_one_of_three_writes_fails(mock_awsapi, tmp_path, monkeypatch):
+    """A run that wrote *some* reports keeps the degraded exit-2 path."""
+    from inspector_report import excel
+
+    monkeypatch.chdir(tmp_path)
+    mock_awsapi.make_session.return_value = MagicMock()
+    mock_awsapi.get_account_id.return_value = "111"
+    mock_awsapi.fetch_findings.return_value = []
+    mock_awsapi.fetch_all_ecr_repos.return_value = set()
+    mock_awsapi.fetch_ecr_images.return_value = {}
+    mock_awsapi.describe_error.side_effect = lambda e: str(e)
+
+    real_write_report = excel.write_report
+    calls = []
+
+    def flaky_write_report(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("disk full")
+        return real_write_report(*args, **kwargs)
+
+    with patch("inspector_report.runner.excel.write_report", side_effect=flaky_write_report):
+        exit_code = cli.main([])
+
+    assert exit_code == 2
+    written = [f for f in tmp_path.iterdir() if f.is_file()]
+    assert len(written) == 2
+    for f in written:
+        assert f.exists()
 
 
 def test_config_from_args_maps_every_flag(tmp_path):

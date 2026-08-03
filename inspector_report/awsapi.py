@@ -74,18 +74,31 @@ def describe_error(exc):
         return _MESSAGES[code]
     if type(exc).__name__ == "EndpointConnectionError":
         return "cannot reach AWS - check the region and network"
+    if isinstance(exc, PermissionError):
+        path = getattr(exc, "filename2", None) or getattr(exc, "filename", None)
+        if path:
+            return "{} is open in another program - close it and re-run".format(path)
+        return "the file is open in another program - close it and re-run"
     return str(exc)
 
 
 def make_session(credentials=None, region=None):
-    """Build a session. credentials=None resolves ambiently (CLI only)."""
+    """Build a session. credentials=None resolves ambiently (CLI only).
+
+    An explicit but incomplete Credentials is refused rather than silently falling back
+    to ambient credentials: a mis-parsed paste that yielded only, say, a region must not
+    produce a session that reports on the machine's own AWS identity under a label the
+    user believes is a different account.
+    """
     if credentials is None:
         return boto3.Session(region_name=region) if region else boto3.Session()
+    if not credentials.is_complete:
+        raise ValueError("access key, secret key and region are all required")
     return boto3.Session(
-        aws_access_key_id=credentials.access_key or None,
-        aws_secret_access_key=credentials.secret_key or None,
+        aws_access_key_id=credentials.access_key,
+        aws_secret_access_key=credentials.secret_key,
         aws_session_token=credentials.session_token or None,
-        region_name=region or credentials.region or None,
+        region_name=region or credentials.region,
     )
 
 

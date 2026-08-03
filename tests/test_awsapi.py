@@ -49,6 +49,37 @@ def test_make_session_without_credentials_is_ambient():
     assert session.region_name == "eu-west-1"
 
 
+def test_make_session_without_credentials_resolves_ambient_identity(monkeypatch):
+    """None must actually inherit the environment's credentials, not merely accept
+    a region - a session built with no keys at all would also pass a region-only
+    assertion without proving ambience was used."""
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "AMBIENTKEY")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "ambientsecret")
+    monkeypatch.delenv("AWS_SESSION_TOKEN", raising=False)
+    session = awsapi.make_session(None, region="eu-west-1")
+    resolved = session.get_credentials()
+    assert resolved.access_key == "AMBIENTKEY"
+    assert resolved.secret_key == "ambientsecret"
+
+
+@pytest.mark.parametrize("creds", [
+    Credentials(access_key="", secret_key="secret", region="us-east-1"),
+    Credentials(access_key="AKIA1", secret_key="", region="us-east-1"),
+    Credentials(access_key="AKIA1", secret_key="secret", region=""),
+])
+def test_make_session_raises_for_incomplete_credentials(creds):
+    with pytest.raises(ValueError, match="access key, secret key and region"):
+        awsapi.make_session(creds)
+
+
+def test_make_session_works_for_complete_credentials():
+    creds = Credentials("AKIA1", "secret", "", "us-east-1")
+    session = awsapi.make_session(creds)
+    assert session.region_name == "us-east-1"
+    resolved = session.get_credentials()
+    assert resolved.access_key == "AKIA1"
+
+
 # --- get_account_id ---
 
 def test_get_account_id_returns_the_account():
@@ -299,3 +330,18 @@ def test_is_credential_error_false_for_repo_missing():
 
 def test_describe_error_translates_expiry():
     assert "expired" in awsapi.describe_error(_client_error("ExpiredTokenException")).lower()
+
+
+def test_describe_error_translates_permission_error_with_path():
+    exc = PermissionError(13, "Permission denied")
+    exc.filename = r"C:\reports\report.xlsx"
+    message = awsapi.describe_error(exc)
+    assert r"C:\reports\report.xlsx" in message
+    assert "close it and re-run" in message
+
+
+def test_describe_error_translates_permission_error_without_path():
+    exc = PermissionError(13, "Permission denied")
+    message = awsapi.describe_error(exc)
+    assert "open in another program" in message
+    assert "close it and re-run" in message

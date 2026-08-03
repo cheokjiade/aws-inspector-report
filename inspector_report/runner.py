@@ -101,8 +101,13 @@ def run(config, progress=None, cancel=None):
 
     base = config.output_name or default_basename(account_id)
     if not os.path.isabs(base):
-        base = os.path.join(config.output_dir, base)
-    paths = derive_output_paths(unique_main_path(base))
+        base = os.path.normpath(os.path.join(config.output_dir, base))
+    # The uniquifier only applies to a default-named report: it exists to stop a
+    # same-minute GUI re-run from clobbering the previous set. An explicit --output
+    # overwrites, as it always did - anything downstream reading a fixed filename
+    # must keep seeing the same path.
+    main_path = base if config.output_name is not None else unique_main_path(base)
+    paths = derive_output_paths(main_path)
 
     # --- Findings: fatal only when nothing at all was retrieved.
     emit("Fetching findings from AWS Inspector v2...", phase="findings")
@@ -219,6 +224,7 @@ def run(config, progress=None, cancel=None):
             ))
 
     written = []
+    write_failures = []
 
     def _write(path, write_callable, description):
         """Write one workbook; a failure here must not abort the other two."""
@@ -227,9 +233,11 @@ def run(config, progress=None, cancel=None):
             written.append(path)
             return True
         except Exception as exc:
+            message = awsapi.describe_error(exc)
+            write_failures.append("{}: {}".format(path, message))
             add_issue(Issue(
                 phase="write", scope=path, code="write-failed",
-                message=str(exc),
+                message=message,
                 effect="{} was not written.".format(description),
                 history_safe=True,
             ))
@@ -312,10 +320,14 @@ def run(config, progress=None, cancel=None):
             emit("ECR cleanup report written to: {} ({} old/idle images across {} repos)".format(
                 paths.cleanup, old_images, len(ecr_images)), phase="write")
 
-    if issues:
-        emit("Completed with {} issue(s).".format(len(issues)), level="warning", phase="run")
-
     if cancelled_mid_run:
         return RunResult(written, counts, issues, error="Run cancelled")
+
+    if not written and write_failures:
+        # Every report failed to write: there is no "Run Issues" sheet anywhere for the
+        # caller to consult, so this cannot be reported as merely-degraded (exit 2). It
+        # must be fatal (exit 1), naming the write failure(s) that caused it.
+        return RunResult(written, counts, issues,
+                          error="No reports were written: {}".format("; ".join(write_failures)))
 
     return RunResult(written, counts, issues)

@@ -86,14 +86,28 @@ def config_from_args(args):
     )
 
 
+def _print_event(event):
+    """Route a progress event to the right stream, prefixed by its level.
+
+    warning/error events go to stderr so they are typographically distinct from
+    ordinary progress on stdout - and so main() never needs to re-print a message
+    the event stream already carried.
+    """
+    if event.level == "warning":
+        print("Warning: {}".format(event.message), file=sys.stderr)
+    elif event.level == "error":
+        print("Error: {}".format(event.message), file=sys.stderr)
+    else:
+        print(event.message)
+
+
 def main(argv=None):
     """Run once and return an exit code: 0 clean, 2 completed with issues, 1 failed."""
     args = parse_args(argv)
     config = config_from_args(args)
-    result = run(config, progress=lambda event: print(event.message))
+    result = run(config, progress=_print_event)
 
     if not result.ok:
-        print("Run failed: {}".format(result.error), file=sys.stderr)
         return 1
     if result.issues:
         print("Completed with {} issue(s); see the 'Run Issues' sheet.".format(len(result.issues)))

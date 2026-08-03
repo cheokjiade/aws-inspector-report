@@ -1,12 +1,16 @@
 import os
 from datetime import datetime, timezone, timedelta
 import pytest
+import openpyxl
+
 from inspector_report.history import (
     find_history_reports,
     read_history_from_report,
     load_history,
+    report_is_history_safe,
     apply_history,
 )
+from inspector_report.issues import RUN_ISSUES_SHEET, HISTORY_MARKER_PREFIX
 from inspector_report.naming import parse_report_filename
 from inspector_report.excel import write_report
 from inspector_report.processing import (
@@ -304,7 +308,9 @@ def test_report_marked_untrustworthy_is_skipped(tmp_path):
     assert read_history_from_report(path) == {}
 
 
-def test_load_history_reports_skipped_file_as_issue(tmp_path):
+def test_load_history_reports_untrusted_report_as_issue(tmp_path):
+    """A past report marked untrustworthy for history must be reported with its own
+    code (history-untrusted), distinct from an unreadable file or a clean empty one."""
     date = datetime(2025, 7, 1, tzinfo=timezone.utc)
     findings = [_finding("app-a", "Title A", date)]
     path = str(tmp_path / "111-inspector-report-250701-1000-latest.xlsx")
@@ -321,7 +327,70 @@ def test_load_history_reports_skipped_file_as_issue(tmp_path):
     assert result == {}
     assert len(seen) == 1
     assert seen[0].phase == "history"
+    assert seen[0].code == "history-untrusted"
     assert seen[0].history_safe is True
+
+
+def test_load_history_clean_empty_report_produces_no_issue(tmp_path):
+    """BLOCKER 2 regression: a past -latest.xlsx from a run that legitimately found
+    nothing must not be mistaken for a partial/untrustworthy one. A healthy run
+    followed by another healthy run must not stamp the second run PARTIAL."""
+    path = str(tmp_path / "111-inspector-report-250701-1000-latest.xlsx")
+    write_report(
+        path,
+        build_severity_summary([]),
+        build_repo_summary([]),
+        build_repo_findings([]),
+    )
+
+    seen = []
+    result = load_history(str(tmp_path), "111", 3650, now=datetime(2025, 7, 2, tzinfo=timezone.utc), on_issue=seen.append)
+    assert result == {}
+    assert seen == []
+
+
+def test_load_history_unreadable_file_reports_history_unreadable(tmp_path):
+    path = tmp_path / "111-inspector-report-250701-1000-latest.xlsx"
+    path.write_bytes(b"not actually an xlsx file")
+
+    seen = []
+    result = load_history(str(tmp_path), "111", 3650, now=datetime(2025, 7, 2, tzinfo=timezone.utc), on_issue=seen.append)
+    assert result == {}
+    assert len(seen) == 1
+    assert seen[0].code == "history-unreadable"
+
+
+def _workbook_with_marker(marker_value):
+    wb = openpyxl.Workbook()
+    ws = wb.create_sheet(RUN_ISSUES_SHEET)
+    ws.cell(1, 1).value = "PARTIAL REPORT - 1 issue(s); see below"
+    ws.cell(2, 1).value = marker_value
+    return wb
+
+
+def test_report_is_history_safe_absent_sheet_is_trustworthy():
+    wb = openpyxl.Workbook()  # no Run Issues sheet at all
+    assert report_is_history_safe(wb) is True
+
+
+def test_report_is_history_safe_exact_yes_marker_is_trustworthy():
+    wb = _workbook_with_marker("{} Yes".format(HISTORY_MARKER_PREFIX))
+    assert report_is_history_safe(wb) is True
+
+
+def test_report_is_history_safe_no_marker_is_untrustworthy():
+    wb = _workbook_with_marker("{} No".format(HISTORY_MARKER_PREFIX))
+    assert report_is_history_safe(wb) is False
+
+
+def test_report_is_history_safe_blank_marker_is_untrustworthy():
+    wb = _workbook_with_marker(None)
+    assert report_is_history_safe(wb) is False
+
+
+def test_report_is_history_safe_malformed_marker_is_untrustworthy():
+    wb = _workbook_with_marker("garbage that does not match the marker format")
+    assert report_is_history_safe(wb) is False
 
 
 def test_read_history_from_report_round_trips_namespaced_repo_name(tmp_path):
