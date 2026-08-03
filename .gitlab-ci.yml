@@ -156,6 +156,9 @@ release:
   rules:
     - if: $CI_COMMIT_TAG
   script:
+    # release-cli's image has no curl; the existence check and the fallback
+    # link-attachment branch below both need it.
+    - apk add --no-cache curl
     - VERSION=${CI_COMMIT_TAG#v}
     - BASE="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/inspector-report/${VERSION}"
     # The exe name below must match what build:windows produces
@@ -163,9 +166,26 @@ release:
     # because check:version already failed the pipeline earlier if
     # $CI_COMMIT_TAG and inspector_report.__version__ disagree.
     - |
-      release-cli create \
-        --tag-name "$CI_COMMIT_TAG" \
-        --name "Inspector Report $CI_COMMIT_TAG" \
-        --description "Windows build attached below. macOS is built locally and attached with scripts/publish-macos.sh; if no macOS asset is listed, it has not been published yet." \
-        --assets-link "{\"name\":\"InspectorReport-${VERSION}-windows-x64.exe\",\"url\":\"${BASE}/InspectorReport-${VERSION}-windows-x64.exe\",\"link_type\":\"package\"}" \
-        --assets-link "{\"name\":\"SHA256SUMS.txt\",\"url\":\"${BASE}/SHA256SUMS.txt\",\"link_type\":\"other\"}"
+      # The macOS artifact is published from a developer's Mac and may create
+      # this release first. release-cli create returns 409 in that case, so
+      # add the links to the existing release instead of failing the pipeline.
+      status=$(curl --silent --output /dev/null --write-out "%{http_code}" \
+        --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
+        "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/releases/${CI_COMMIT_TAG}")
+      if [ "$status" = "404" ]; then
+        release-cli create \
+          --tag-name "$CI_COMMIT_TAG" \
+          --name "Inspector Report $CI_COMMIT_TAG" \
+          --description "Windows build attached below. macOS is built locally and attached with scripts/publish-macos.sh; if no macOS asset is listed, it has not been published yet." \
+          --assets-link "{\"name\":\"InspectorReport-${VERSION}-windows-x64.exe\",\"url\":\"${BASE}/InspectorReport-${VERSION}-windows-x64.exe\",\"link_type\":\"package\"}" \
+          --assets-link "{\"name\":\"SHA256SUMS.txt\",\"url\":\"${BASE}/SHA256SUMS.txt\",\"link_type\":\"other\"}"
+      else
+        echo "Release $CI_COMMIT_TAG already exists (HTTP $status); adding Windows asset links."
+        for entry in "InspectorReport-${VERSION}-windows-x64.exe:package" "SHA256SUMS.txt:other"; do
+          name=${entry%:*}; type=${entry#*:}
+          curl --fail --silent --show-error --request POST \
+            --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
+            --data "name=${name}" --data "url=${BASE}/${name}" --data "link_type=${type}" \
+            "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/releases/${CI_COMMIT_TAG}/assets/links"
+        done
+      fi

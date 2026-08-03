@@ -190,13 +190,21 @@ Versions live in one place: `inspector_report/__init__.py`.
 1. Bump `__version__`, commit, and tag: `git tag v1.2.0 && git push --tags`
 2. The pipeline runs the tests, checks the tag matches `__version__`, builds
    `InspectorReport-1.2.0-windows-x64.exe`, and creates the GitLab release.
-3. On a Mac, build and attach the macOS bundle:
+3. On a Mac, build and attach the macOS bundle. This step is order-independent
+   with respect to the pipeline — run it before or after the tag pipeline
+   finishes; whichever side creates the release first, the other just adds
+   its own asset links to it:
 
    ```bash
+   export GITLAB_PROJECT=team/aws-inspector-report
+    export GITLAB_TOKEN=<pat-with-api-scope>
    ./scripts/build-macos.sh
-   GITLAB_PROJECT=team/aws-inspector-report GITLAB_TOKEN=<pat-with-api-scope> \
-     ./scripts/publish-macos.sh v1.2.0
+   ./scripts/publish-macos.sh v1.2.0
    ```
+
+   The leading space before the second `export` keeps the token out of shell
+   history when `HISTCONTROL=ignorespace` (bash) or `setopt HIST_IGNORE_SPACE`
+   (zsh) is set.
 
 The macOS step is manual because this GitLab instance has no macOS runner
 (see `docs/RUNNERS.md`). The architecture of the Mac binary is whatever the
