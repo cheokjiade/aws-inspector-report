@@ -1,0 +1,127 @@
+# AGENTS.md
+
+The canonical agent guide for aws-inspector-report. Read this before making a change.
+
+## What this is
+
+A tool that pulls AWS Inspector v2 findings for ECR container images and writes them
+to Excel workbooks: a full findings report, a latest-image-only report (with
+first-discovered dates preserved across runs), and an ECR cleanup report. It ships as
+a CLI (`inspector_report/cli.py`) for scheduled runs and a Tk desktop app
+(`inspector_report/gui/`) for interactive multi-account use, both built on the same
+`runner.run()` engine. Precise behavior is in [docs/SPEC.md](docs/SPEC.md); how the
+code is organized and what must not break is in
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+## Commands
+
+Run from the repository root.
+
+```bash
+# Run the CLI
+python report.py --help
+python report.py --severity CRITICAL --severity HIGH
+
+# Run the GUI
+python gui.py
+
+# Run the whole test suite
+python -m pytest tests/ -q
+
+# Run one test file
+python -m pytest tests/test_runner.py -q
+
+# Build the frozen binary (Windows shown; see .gitlab-ci.yml for the exact CI steps)
+python -m venv .buildvenv
+.buildvenv\Scripts\pip install -r requirements.txt -r requirements-build.txt
+.buildvenv\Scripts\pyinstaller --clean --noconfirm packaging\inspector-report.spec
+
+# The --selftest check: verifies a build can write a workbook, construct AWS
+# clients, and load Tk. Works unfrozen too, for a quick check without a full build.
+python gui.py --selftest
+dist\InspectorReport.exe --selftest
+```
+
+`--selftest` degrades the Tk window check to a warning (not a failure) when no
+display is available — expected on a headless build runner, see
+[docs/RUNNERS.md](docs/RUNNERS.md).
+
+## Layout
+
+Don't duplicate it here — see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the
+module table, the data flow (`RunConfig → runner.run → RunResult`), and the GUI
+layering rule (`state.py`/`worker.py`/`redact.py` are Tk-free and tested; widget
+modules hold no logic).
+
+## Conventions
+
+- **Python 3.8 compatibility.** No walrus-in-comprehension edge cases, no
+  `match` statements, nothing that needs 3.9+ stdlib typing generics at runtime. The
+  frozen builds target whatever Python the build runner has (3.11 in CI), but the
+  source must still run on 3.8.
+- **Conventional Commits** (`feat:`, `fix:`, `docs:`, `build:`, `ci:`, `chore:`) — see
+  `git log` for the pattern already in use on this branch.
+- **No new runtime dependencies.** `requirements.txt` is boto3 and openpyxl, on
+  purpose — every added dependency is another thing PyInstaller has to bundle
+  correctly (see the `hiddenimports` comment in `packaging/inspector-report.spec`) and
+  another thing that can silently break the frozen build without breaking `pytest`.
+  Build-only tools go in `requirements-build.txt` instead, never `requirements.txt`.
+- **Tests live in `tests/` and mirror module names**: `naming.py` →
+  `test_naming.py`, `runner.py` → `test_runner.py`, `gui/state.py` →
+  `test_gui_state.py`, and so on. Put a new module's tests in the correspondingly
+  named file rather than folding them into an unrelated one.
+
+## Invariants
+
+The six rules from [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), restated as rules.
+An agent that breaks one silently breaks a report.
+
+1. **All generated names come from `naming.py`.** A report path, sheet name, or
+   filename built anywhere else will eventually disagree with the one place that
+   reads it back.
+2. **Only `awsapi.py` imports boto3; every function takes an explicit session.**
+   Anything else that talks to AWS ambiently risks one environment silently reporting
+   on another account's identity.
+3. **No `print()` outside `cli.py`.** A frozen windowed GUI build has no console; a
+   stray `print()` elsewhere can crash a thread that has no stdout to write to.
+4. **Credentials are never persisted, logged, or placed in a repr.** They are
+   short-lived and pasted by the user; treat every new code path that touches a
+   `Credentials` object as a place a secret could leak until proven otherwise.
+5. **The Excel writer and the history reader must agree on sheet names** — both call
+   `naming.derive_sheet_name`, in the same iteration order, for exactly this reason.
+   Changing sheet-naming logic anywhere but `naming.py` breaks history silently, not
+   loudly.
+6. **Failures before any findings exist are fatal; everything after degrades with a
+   recorded `Issue`; an issue that changes which findings appear sets
+   `history_safe=False`.** Getting the `history_safe` flag wrong doesn't crash
+   anything — it just poisons a future run's first-discovered dates with data that
+   was known to be incomplete, silently.
+
+## Where things go
+
+| Change | Touch |
+|---|---|
+| A new report column | `excel.py` **and** `history.py` (both, or history silently breaks) **and** `docs/SPEC.md` |
+| A new CLI flag | `cli.py` **and** `runner.RunConfig` **and** `README.md` |
+| A new GUI decision (what's runnable, what a paste means, staleness, …) | `gui/state.py` — never a widget module |
+| A new AWS call | `awsapi.py` only |
+
+## Gotchas
+
+- **Sheet names are truncated to 31 characters and sanitised** (`naming.py`,
+  `MAX_SHEET_NAME`). The writer and the reader reproduce the same truncation and
+  collision-suffix (`_2`, `_3`, …) algorithm independently — they must move together,
+  or a repo's per-repo sheet and its history entry will quietly mismatch.
+- **Report filenames are parsed back as local time**, not UTC
+  (`naming.parse_report_filename`) — because `naming.default_basename` writes them in
+  local time. Treating them as UTC skews the history lookback window by the local UTC
+  offset.
+- **`Credentials` is frozen with `repr=False` on the secret fields** (`secret_key`,
+  `session_token`). Don't add a new secret field without also marking it
+  `field(repr=False)`, and don't `str()`/format a `Credentials` instance anywhere that
+  might end up in a log.
+- **The GUI worker (`gui/worker.py`) must never touch a widget.** It runs on a
+  background thread; Tk is not thread-safe, and touching a widget from off the main
+  thread corrupts the event loop, sometimes only under load. Everything it needs to
+  say goes on the queue as a `(kind, payload)` tuple for the Tk thread to drain via
+  `root.after`.

@@ -57,8 +57,14 @@ nothing at all — never a main report reflecting only part of a run.
 
 Each workbook is saved atomically: it is written to a temporary file in the target
 directory first, then moved into place. A save interrupted partway (crash, disk full)
-cannot leave a truncated file sitting under a valid report name — history lookup would
-otherwise treat a half-written `-latest.xlsx` as a legitimate report with zero entries.
+never replaces a valid report with a truncated one — the rename is the only operation
+that can make the final report name point at the new file, and it only happens after
+the save completes. History lookup for a given account therefore always finds either
+the previous run's complete report or no report at all. A `-latest.xlsx` it does
+encounter that is nonetheless corrupt or truncated (for some other reason, e.g. a
+locked or partially-copied file) fails to open and is skipped as `history-unreadable`
+(see [Error Handling](#error-handling)) — it is never silently read as a legitimate
+report with zero entries.
 
 ### 1. Main report — `{account_id}-inspector-report-{YYMMDD}-{HHmm}.xlsx`
 
@@ -184,14 +190,14 @@ The write order and collision-resolution algorithm must remain synchronized betw
 
 | Condition | Behavior |
 |---|---|
-| `sts:GetCallerIdentity` fails | CLI: account ID resolves to `"unknown"`, run continues with an issue recorded. Programmatic callers that disallow this abort before writing anything |
+| `sts:GetCallerIdentity` fails (credentials are complete but invalid, expired, or lack permission) | The CLI sets `allow_unknown_account=True`: the run continues with account ID `"unknown"` after recording an `identity-unresolved` issue (filename uses "unknown"; history lookup is disabled for this run). A caller that does not set `allow_unknown_account` — the GUI — gets a fatal `RunResult` and nothing is written |
 | `ecr:DescribeRepositories` fails | Repository set falls back to repos derived from current findings; an issue is recorded. History remains trustworthy — only zero-finding repos are dropped, so no finding reaching `-latest.xlsx` is affected |
 | `ecr:DescribeImages` fails for a specific repo | That repo's cleanup data is empty, an issue names the repo, and the report is marked untrustworthy for history. A credential failure stops the sweep instead of repeating for every remaining repo |
 | `--ignore-file` path does not exist or is unreadable | Underlying `OSError` propagates and aborts the run before any report is written |
 | Past history xlsx is corrupt, truncated, or locked | Skipped; recorded as issue `history-unreadable`. Nothing in the package prints — a frozen windowed app has no stdout |
 | Past history xlsx is marked `Trustworthy for history: No` (or its marker is blank or unparseable) | Skipped; recorded as issue `history-untrusted`. A blank/malformed marker is treated as untrusted, not assumed safe |
 | Past history xlsx opens cleanly but contributes no entries (e.g. a prior run that legitimately found nothing, or has no `Repository Summary` sheet) | Skipped; **no issue recorded**. A clean, empty history report is not evidence that the current run is partial |
-| AWS credentials missing/invalid, or an explicit but incomplete `Credentials` (GUI paste missing a field) | `make_session`/`get_account_id` raise; `runner.run` catches this and returns a fatal `RunResult` with a translated, traceback-free message. Nothing is written. CLI exits 1. An incomplete `Credentials` is rejected up front rather than silently falling back to the machine's ambient AWS identity |
+| An explicit but incomplete `Credentials` (GUI paste missing access key, secret key, or region) | `make_session` raises a `ValueError` before any AWS call is attempted; `runner.run` returns a fatal `RunResult` with a translated, traceback-free message. Nothing is written. This path is GUI-only — the CLI always passes `credentials=None` and resolves ambiently. Rejected up front rather than silently falling back to the machine's ambient AWS identity |
 | Every report write fails (e.g. destination directory does not exist, or a file is open in another program) | `RunResult.error` is set (`ok` is `False`) since no `Run Issues` sheet exists anywhere to report through — exit 1, not 2. A run that wrote at least one report keeps the degraded exit-2 path |
 
 ## Non-goals
