@@ -3,7 +3,8 @@ import tempfile
 from datetime import datetime, timezone
 import pytest
 import openpyxl
-from report import write_report, build_severity_summary, build_repo_summary, build_repo_findings
+from inspector_report.excel import write_report
+from inspector_report.processing import build_severity_summary, build_repo_summary, build_repo_findings
 
 
 def make_normalized(severity="HIGH", repo="my-app", age_bucket="< 30 days", vuln_id="CVE-2024-0001"):
@@ -154,3 +155,70 @@ def test_duplicate_truncated_sheet_names_no_crash(tmp_path):
     assert len(set(repo_sheets)) == 2  # no duplicates
     for s in repo_sheets:
         assert len(s) <= 31
+
+
+from inspector_report.issues import Issue, RUN_ISSUES_SHEET
+
+
+def _minimal_args(findings):
+    return (
+        build_severity_summary(findings),
+        build_repo_summary(findings),
+        build_repo_findings(findings),
+    )
+
+
+def test_namespaced_repo_name_does_not_crash(tmp_path):
+    findings = [{
+        "repo": "team/payments-api",
+        "severity": "HIGH",
+        "title": "CVE-1 - openssl",
+        "remediation": "",
+        "first_observed": datetime(2025, 1, 1, tzinfo=timezone.utc),
+        "age_days": 10,
+        "age_bucket": "< 30 days",
+        "vulnerability_id": "CVE-1",
+    }]
+    path = str(tmp_path / "report.xlsx")
+    write_report(path, *_minimal_args(findings))
+
+    wb = openpyxl.load_workbook(path)
+    assert "team-payments-api" in wb.sheetnames
+    # The full name is still the source of truth in the summary
+    assert wb["Repository Summary"].cell(2, 1).value == "team/payments-api"
+
+
+def test_no_run_issues_sheet_when_no_issues(tmp_path):
+    path = str(tmp_path / "report.xlsx")
+    write_report(path, *_minimal_args([]))
+    assert RUN_ISSUES_SHEET not in openpyxl.load_workbook(path).sheetnames
+
+
+def test_run_issues_sheet_lists_issues_and_marks_history_safe(tmp_path):
+    path = str(tmp_path / "report.xlsx")
+    issues = [Issue("ecr", "app-a", "describe-images-failed", "boom", "Repo omitted", history_safe=False)]
+    write_report(path, *_minimal_args([]), issues=issues)
+
+    ws = openpyxl.load_workbook(path)[RUN_ISSUES_SHEET]
+    assert "PARTIAL REPORT" in ws.cell(1, 1).value
+    assert ws.cell(2, 1).value == "Trustworthy for history: No"
+    assert [ws.cell(4, c).value for c in range(1, 7)] == [
+        "S/N", "Time (UTC)", "Phase", "Scope", "Message", "Effect on this report"
+    ]
+    assert ws.cell(5, 3).value == "ecr"
+    assert ws.cell(5, 4).value == "app-a"
+
+
+def test_run_issues_sheet_stays_history_safe_when_all_issues_are(tmp_path):
+    path = str(tmp_path / "report.xlsx")
+    issues = [Issue("history", "old.xlsx", "unreadable", "locked", "One past report skipped")]
+    write_report(path, *_minimal_args([]), issues=issues)
+    ws = openpyxl.load_workbook(path)[RUN_ISSUES_SHEET]
+    assert ws.cell(2, 1).value == "Trustworthy for history: Yes"
+
+
+def test_write_is_atomic_leaving_no_temp_file(tmp_path):
+    path = str(tmp_path / "report.xlsx")
+    write_report(path, *_minimal_args([]))
+    leftovers = [p.name for p in tmp_path.iterdir() if p.name != "report.xlsx"]
+    assert leftovers == []

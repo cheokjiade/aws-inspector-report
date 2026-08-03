@@ -1,7 +1,7 @@
 import os
 from datetime import datetime, timezone
 import openpyxl
-from report import write_ecr_cleanup_report
+from inspector_report.excel import write_ecr_cleanup_report
 
 
 def _img(digest, tags, pushed_at, last_pulled=None):
