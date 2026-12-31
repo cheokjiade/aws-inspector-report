@@ -2,6 +2,12 @@
 
 Generates Excel reports from AWS Inspector v2 ECR container vulnerability findings.
 
+**Using an AI agent?** Paste this into it:
+
+```text
+Clone https://github.com/cheokjiade/aws-inspector-report, then follow "Using the tool" in its AGENTS.md to install it and generate my ECR vulnerability report.
+```
+
 ## Prerequisites
 
 ### Python 3.8+
@@ -264,6 +270,6 @@ Skip with `--skip-cleanup`.
 ## Running tests
 
 ```bash
-pip install pytest pytest-mock
+pip install -r requirements-dev.txt
 python -m pytest tests/ -q
 ```

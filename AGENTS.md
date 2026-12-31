@@ -1,6 +1,8 @@
 # AGENTS.md
 
-The canonical agent guide for aws-inspector-report. Read this before making a change.
+The canonical agent guide for aws-inspector-report. Generating reports for a user? Read
+[Using the tool](#using-the-tool). Changing the code? Read everything from
+[Commands](#commands) on first.
 
 ## What this is
 
@@ -13,12 +15,43 @@ a CLI (`inspector_report/cli.py`) for scheduled runs and a Tk desktop app
 code is organized and what must not break is in
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
+## Using the tool
+
+Use the CLI; the GUI needs a human. From the repository root, ideally in a virtual
+environment (Python 3.8+):
+
+```bash
+python -m pip install -r requirements.txt
+python report.py --region us-east-1
+```
+
+- **Credentials** come from the standard AWS chain (environment, `AWS_PROFILE`, role).
+  Never ask the user to paste keys into chat; have them sign in or name a profile. The
+  required IAM permissions, all read-only, are in [README.md](README.md#aws-credentials).
+- **Confirm the account and region with the user** before the first run. A region must
+  come from `--region`, `AWS_DEFAULT_REGION`, or the profile.
+- **Exit codes:** `0` clean; `2` reports written but some data is missing, so read the
+  **Run Issues** sheet and tell the user what is missing; `1` failed, reason on stderr.
+- **Output** is up to three `.xlsx` files in the current directory, with their paths
+  printed on stdout. Keep the default names and directory between runs: a custom
+  `--output` name isn't picked up as history, so first-discovered dates are lost.
+- **Never run the delete commands in the cleanup report without the user's explicit
+  approval.** "In use" is known only from the findings fetched in that run, so a running
+  image with no matching finding is listed under **Images to Delete**. `--severity`,
+  `--repo` and `--status` make this worse: generate cleanup reports without them, and
+  check that an image is really idle before deleting it.
+
+All flags: `python report.py --help`, or [README.md](README.md#options).
+
 ## Commands
 
 Run from the repository root.
 
 ```bash
-# Run the CLI
+# Install runtime and test dependencies
+python -m pip install -r requirements-dev.txt
+
+# Run the CLI (calls AWS; the test suite needs no credentials)
 python report.py --help
 python report.py --severity CRITICAL --severity HIGH
 
